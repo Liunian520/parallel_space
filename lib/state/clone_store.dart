@@ -52,9 +52,15 @@ class CloneStore extends ChangeNotifier {
   static const _defaultsKey = 'clone.defaults.v1';
   static const _askKey = 'clone.defaults.ask';
 
+  static const virtualGmsPackages = {
+    'com.android.vending',
+    'com.google.android.gms',
+    'com.google.android.gsf',
+  };
+
   /// 工作资料常见预装，不应出现在「我的分身」里（用户可通过添加分身显式加入非商店类应用）。
   static const _presetWorkPackages = {
-    'com.android.vending',
+    ...virtualGmsPackages,
     'com.xiaomi.market',
     'com.xiaomi.mipicks',
     'com.android.contacts',
@@ -73,7 +79,6 @@ class CloneStore extends ChangeNotifier {
     'com.mi.android.globalminusscreen', // 不是文件，保险
     'com.android.providers.downloads.ui',
     'com.android.settings',
-    'com.google.android.gms',
     'com.google.android.packageinstaller',
     'com.google.android.permissioncontroller',
     'com.android.chrome',
