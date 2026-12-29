@@ -45,6 +45,7 @@ object VirtualEngine {
             attachOk = true
             try { ClonePermissionFix.install() } catch (t: Throwable) { Log.w(TAG, "perm fix", t) }
             try { CloneWindowFix.install() } catch (t: Throwable) { Log.w(TAG, "window fix", t) }
+            try { ClonePlatformCompat.install() } catch (t: Throwable) { Log.w(TAG, "platform compat", t) }
             if (lastError?.startsWith("attach:") == true) lastError = null
         } catch (t: Throwable) {
             attachOk = false
@@ -152,7 +153,7 @@ object VirtualEngine {
             try {
                 for (pi in BlackBoxCore.get().getInstalledPackages(0, uid)) {
                     val pkg = pi.packageName ?: continue
-                    if (pkg == BlackBoxCore.getHostPkg()) continue
+                    if (pkg == BlackBoxCore.getHostPkg() || VirtualGms.isComponent(pkg)) continue
                     val label = try {
                         pi.applicationInfo?.loadLabel(BlackBoxCore.getPackageManager())?.toString() ?: pkg
                     } catch (_: Exception) {

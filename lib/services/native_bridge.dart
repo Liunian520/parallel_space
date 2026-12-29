@@ -251,6 +251,18 @@ class NativeBridge {
     return m == null ? {'available': false} : Map<String, dynamic>.from(m);
   }
 
+  static Future<Map<String, dynamic>> virtualGms(
+    String pkg, {
+    required int userId,
+    bool install = false,
+  }) async {
+    final result = await _call<Map>(
+      install ? 'installVirtualGms' : 'virtualGmsStatus',
+      {'pkg': pkg, 'userId': userId},
+    );
+    return result == null ? {'r': 'unavailable'} : Map<String, dynamic>.from(result);
+  }
+
   /// 冷启动失败后再初始化一次引擎，并返回最新状态。
   static Future<Map<String, dynamic>> retryVirtualEngine() async {
     final m = await _call<Map>('retryVirtualEngine');

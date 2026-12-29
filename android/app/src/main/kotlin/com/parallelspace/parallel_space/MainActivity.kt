@@ -174,6 +174,15 @@ class MainActivity : FlutterFragmentActivity() {
                     "repairWorkLink" -> result.success(WorkProfile.repairLink(this, this))
                     "virtualStatus" -> result.success(VirtualEngine.status())
                     "retryVirtualEngine" -> result.success(VirtualEngine.retry(this))
+                    "virtualGmsStatus", "installVirtualGms" -> {
+                        val pkg = call.argument<String>("pkg") ?: ""
+                        val userId = call.argument<Int>("userId") ?: -1
+                        val install = call.method == "installVirtualGms"
+                        background(result) {
+                            if (VirtualEngine.available) VirtualGms.configure(packageManager, pkg, userId, install)
+                            else mapOf("r" to "unavailable")
+                        }
+                    }
                     "listVirtualClones" -> result.success(VirtualEngine.listReport())
                     "recoverableClones" -> result.success(CloneRecovery.scan(this))
                     "cloneVirtual" -> result.success(VirtualEngine.clone(call.argument<String>("pkg")!!, call.argument<Int>("userId") ?: 0))

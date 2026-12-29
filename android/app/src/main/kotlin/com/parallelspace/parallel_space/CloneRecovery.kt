@@ -12,13 +12,13 @@ import java.io.File
 object CloneRecovery {
     private data class Hit(val pkg: String, val userId: Int, val label: String)
 
-    fun diskHasClones(ctx: Context): Boolean = scanDisk(ctx).isNotEmpty()
+    fun diskHasClones(ctx: Context): Boolean = scanDisk(ctx).any { !VirtualGms.isComponent(it.pkg) }
 
     fun scan(ctx: Context): List<Map<String, Any?>> {
         val merged = LinkedHashMap<String, Hit>()
         fun put(hit: Hit, preferLabel: Boolean) {
             if (!validPkg(hit.pkg) || hit.userId !in 0..63) return
-            if (hit.pkg == ctx.packageName) return
+            if (hit.pkg == ctx.packageName || VirtualGms.isComponent(hit.pkg)) return
             val key = "${hit.pkg}#${hit.userId}"
             val prev = merged[key]
             val label = hit.label.trim()

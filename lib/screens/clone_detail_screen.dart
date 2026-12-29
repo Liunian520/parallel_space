@@ -11,6 +11,7 @@ import '../state/clone_store.dart';
 import '../state/private_space_store.dart';
 import '../widgets/app_icon.dart';
 import '../widgets/blob_background.dart';
+import '../widgets/clone_gms_section.dart';
 import '../widgets/glass.dart';
 import '../widgets/default_clone_section.dart';
 import '../widgets/device_identity_section.dart';
@@ -156,6 +157,7 @@ class CloneDetailScreen extends StatelessWidget {
                 ),
               ]),
               DeviceIdentitySection(clone: c),
+              if (store.engineAvailable) CloneGmsSection(key: ValueKey(c.uid), clone: c),
               LocationSection(clone: c),
               SectionCard(title: '省电', children: [
                 GlassTile(

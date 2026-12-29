@@ -56,6 +56,7 @@ class _AddCloneScreenState extends State<AddCloneScreen> {
     final q = _q.trim().toLowerCase();
     final map = <AppCategory, List<AppInfo>>{};
     for (final a in _apps ?? const <AppInfo>[]) {
+      if (CloneStore.virtualGmsPackages.contains(a.packageName)) continue;
       if (a.system && !_showSystem) continue;
       if (q.isNotEmpty &&
           !a.name.toLowerCase().contains(q) &&
