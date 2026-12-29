@@ -2,6 +2,7 @@ package com.parallelspace.parallel_space
 
 import android.content.Context
 import androidx.core.content.pm.ShortcutManagerCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -11,8 +12,88 @@ import java.io.File
  */
 object CloneRecovery {
     private data class Hit(val pkg: String, val userId: Int, val label: String)
+    data class DiskClone(val pkg: String, val userId: Int)
 
-    fun diskHasClones(ctx: Context): Boolean = scanDisk(ctx).any { !VirtualGms.isComponent(it.pkg) }
+    fun diskHasClones(ctx: Context): Boolean = scanDiskClones(ctx).isNotEmpty()
+
+    fun scanDiskClones(ctx: Context): List<DiskClone> {
+        val seen = LinkedHashMap<String, DiskClone>()
+        for (hit in scanDisk(ctx)) {
+            if (!validPkg(hit.pkg) || hit.userId !in 0..63) continue
+            if (hit.pkg == ctx.packageName || VirtualGms.isComponent(hit.pkg)) continue
+            val key = "${hit.pkg}#${hit.userId}"
+            if (!seen.containsKey(key)) {
+                seen[key] = DiskClone(hit.pkg, hit.userId)
+            }
+        }
+        return seen.values.toList()
+    }
+
+    /** 从 Flutter 已保存的分身列表里读取身份（仅 pkg + userId，不读写任何密码或应用数据）。 */
+    fun scanSavedClones(ctx: Context): List<DiskClone> = try {
+        val app = ctx.applicationContext ?: ctx
+        val raw = app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            .getString("flutter.clones.v1", null) ?: return emptyList()
+        val start = raw.indexOf('[')
+        if (start < 0) return emptyList()
+        val arr = JSONArray(raw.substring(start))
+        val seen = LinkedHashMap<String, DiskClone>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val pkg = o.optString("pkg").trim()
+            if (!validPkg(pkg) || pkg == app.packageName || VirtualGms.isComponent(pkg)) continue
+            val uid = o.optString("uid")
+            val fallbackUserId = CloneId.userId(uid)
+            val userId = when {
+                o.has("u") -> o.optInt("u", fallbackUserId)
+                o.has("userId") -> o.optInt("userId", fallbackUserId)
+                else -> fallbackUserId
+            }
+            if (userId !in 0..63) continue
+            val key = "$pkg#$userId"
+            if (!seen.containsKey(key)) {
+                seen[key] = DiskClone(pkg, userId)
+            }
+        }
+        seen.values.toList()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    /** 只读诊断摘要：仅统计目录名和子项数量，不读取文件内容或隐私数据。 */
+    fun inspectStorage(ctx: Context): String = try {
+        val app = ctx.applicationContext ?: ctx
+        val parent = app.filesDir?.parentFile
+        val appDirs = parent?.let {
+            File(it, "blackbox/data/app").listFiles()
+                ?.filter { d -> d.isDirectory }
+                ?.map { d -> d.name }
+                ?.sorted()
+                ?.take(10)
+        } ?: emptyList()
+        val userDirs = ArrayList<String>()
+        if (parent != null) {
+            for ((rel, tag) in listOf("blackbox/data/user" to "u", "blackbox/data/user_de" to "de")) {
+                val users = File(parent, rel).listFiles() ?: continue
+                for (userDir in users.sortedBy { it.name }) {
+                    if (!userDir.isDirectory) continue
+                    if (userDir.name.toIntOrNull() == null) continue
+                    val pkgs = userDir.listFiles() ?: continue
+                    for (pkgDir in pkgs.sortedBy { it.name }) {
+                        if (!pkgDir.isDirectory) continue
+                        if (userDirs.size >= 16) break
+                        userDirs += "$tag/${userDir.name}/${pkgDir.name}(${pkgDir.list()?.size ?: -1})"
+                    }
+                }
+            }
+        }
+        val saved = scanSavedClones(app).take(16).map { "${it.pkg}#${it.userId}" }
+        val names = scanNames(app).take(16).map { "${it.pkg}#${it.userId}" }
+        val shortcuts = scanShortcuts(app).take(16).map { "${it.pkg}#${it.userId}" }
+        "appDirs=$appDirs userDirs=$userDirs saved=$saved names=$names shortcuts=$shortcuts"
+    } catch (t: Throwable) {
+        "inspectErr=${t.javaClass.simpleName}:${t.message}"
+    }
 
     fun scan(ctx: Context): List<Map<String, Any?>> {
         val merged = LinkedHashMap<String, Hit>()
@@ -83,8 +164,13 @@ object CloneRecovery {
             for (info in pinned) {
                 val intent = info.intent ?: continue
                 if (intent.component?.className != ShortcutTrampolineActivity::class.java.name) continue
-                val pkg = intent.getStringExtra(Shortcuts.EXTRA_PKG) ?: continue
-                val userId = CloneId.userId(intent.getStringExtra(MainActivity.EXTRA_CLONE_ID))
+                val rawDataId = intent.data?.lastPathSegment?.let { android.net.Uri.decode(it) }
+                val rawCloneId = intent.getStringExtra(MainActivity.EXTRA_CLONE_ID)?.takeIf { it.isNotBlank() }
+                    ?: rawDataId
+                val pkg = intent.getStringExtra(Shortcuts.EXTRA_PKG)?.takeIf { it.isNotBlank() }
+                    ?: CloneId.pkg(rawCloneId).takeIf { it.isNotBlank() }
+                    ?: continue
+                val userId = CloneId.userId(rawCloneId)
                 out += Hit(pkg, userId, info.shortLabel?.toString() ?: "")
             }
             out

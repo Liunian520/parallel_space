@@ -10,6 +10,7 @@ import 'package:parallel_space/screens/vault_screen.dart';
 import 'package:parallel_space/services/backup_codec.dart';
 import 'package:parallel_space/services/vault_group.dart';
 import 'package:parallel_space/state/settings_store.dart';
+import 'package:parallel_space/widgets/section_tile.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'fake_native.dart';
@@ -21,14 +22,14 @@ Future<void> settle(WidgetTester t, [int frames = 20]) async {
 }
 
 void main() {
-  test('版本号只加最后一位：1.3.43 → 12343', () {
-    expect(kAppVersionName, '1.3.43');
-    expect(kAppVersionCode, 12343);
-    expect(encodeVersionCode(1, 3, 43), kAppVersionCode);
-    expect(versionCodeFromName('1.3.43'), 12343);
-    expect(encodeVersionCode(1, 3, 43), greaterThan(12302));
-    expect(encodeVersionCode(1, 3, 43), greaterThan(10305));
-    expect(encodeVersionCode(1, 3, 43), greaterThan(12341));
+  test('版本号只加最后一位：1.3.85 → 12385', () {
+    expect(kAppVersionName, '1.3.85');
+    expect(kAppVersionCode, 12385);
+    expect(encodeVersionCode(1, 3, 85), kAppVersionCode);
+    expect(versionCodeFromName('1.3.85'), 12385);
+    expect(encodeVersionCode(1, 3, 85), greaterThan(12302));
+    expect(encodeVersionCode(1, 3, 85), greaterThan(10305));
+    expect(encodeVersionCode(1, 3, 85), greaterThan(12384));
   });
 
   test('密码本按分身分组，当前包名排在前面', () {
@@ -88,12 +89,20 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     final st = SettingsStore(prefs);
     expect(st.toolboxOverlay, isFalse);
-    st.set((s) => s.toolboxOverlay = true);
+    expect(st.toolboxOnlyInClone, isTrue);
+    st.set((s) {
+      s.toolboxOverlay = true;
+      s.toolboxOnlyInClone = false;
+    });
     expect(prefs.getBool('s.toolbox'), isTrue);
+    expect(prefs.getBool('s.toolboxOnlyInClone'), isFalse);
     expect(st.toBackup()['toolbox'], isTrue);
+    expect(st.toBackup()['toolboxOnlyInClone'], isFalse);
     expect(BackupCodec.settingKeys, contains('toolbox'));
-    st.applyBackup({'toolbox': false});
+    expect(BackupCodec.settingKeys, contains('toolboxOnlyInClone'));
+    st.applyBackup({'toolbox': false, 'toolboxOnlyInClone': true});
     expect(st.toolboxOverlay, isFalse);
+    expect(st.toolboxOnlyInClone, isTrue);
   });
 
   testWidgets('设置底部有开源署名，并能打开工具箱和机型适配', (t) async {
@@ -127,7 +136,10 @@ void main() {
     await t.tap(find.widgetWithText(ListTile, '工具箱'));
     await settle(t, 30);
     expect(find.byType(ToolboxScreen), findsOneWidget);
-    await t.tap(find.descendant(of: find.byType(ToolboxScreen), matching: find.byType(Switch)));
+    await t.tap(find.descendant(
+      of: find.widgetWithText(ListTile, '分身运行时显示'),
+      matching: find.byType(Switch),
+    ));
     await settle(t);
     expect(find.text('需要悬浮窗权限'), findsOneWidget);
     await t.tap(find.text('去开启'));
@@ -141,6 +153,62 @@ void main() {
     expect(find.textContaining('流年似水'), findsOneWidget);
     expect(find.text('https://github.com/Liunian520/parallel_space'), findsOneWidget);
     expect(find.textContaining(kAppVersionName), findsWidgets);
+  });
+
+  testWidgets('工具箱支持切换「仅在分身应用内显示」并同步原生', (t) async {
+    final native = FakeNative()..overlayGranted = true;
+    native.install(t);
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await t.pumpWidget(buildProviders(prefs, child: const MaterialApp(home: ToolboxScreen())));
+    await settle(t);
+
+    expect(find.text('仅在分身应用内显示'), findsOneWidget);
+    expect(find.text('离开分身应用后自动隐藏悬浮窗，回到分身立即显示'), findsOneWidget);
+    final tileFinder = find.widgetWithText(ListTile, '仅在分身应用内显示');
+    final swFinder = find.descendant(of: tileFinder, matching: find.byType(Switch));
+    expect(t.widget<Switch>(swFinder).value, isTrue);
+
+    await t.tap(swFinder);
+    await settle(t);
+    expect(find.text('切到桌面或其他应用时也保留悬浮窗，方便跨应用使用'), findsOneWidget);
+    expect(t.widget<Switch>(swFinder).value, isFalse);
+    expect(native.methods, contains('setToolboxOnlyInClone'));
+    expect(native.toolboxOnlyInClone, isFalse);
+    expect(prefs.getBool('s.toolboxOnlyInClone'), isFalse);
+  });
+
+  testWidgets('工具箱显示范围分段选择器可切换并在 320x568@1.3x 下无溢出', (t) async {
+    final native = FakeNative()..overlayGranted = true;
+    native.install(t);
+    await t.binding.setSurfaceSize(const Size(320, 568));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await t.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(size: Size(320, 568), textScaler: TextScaler.linear(1.3)),
+        child: buildProviders(prefs, child: const MaterialApp(home: ToolboxScreen())),
+      ),
+    );
+    await settle(t);
+
+    await t.scrollUntilVisible(
+      find.text('工具箱显示范围'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await settle(t);
+    expect(find.text('工具箱显示范围'), findsOneWidget);
+    expect(find.text('仅分身内显示'), findsOneWidget);
+    expect(find.text('切出后仍保留'), findsOneWidget);
+
+    await t.ensureVisible(find.text('切出后仍保留'));
+    await t.tap(find.text('切出后仍保留'));
+    await settle(t);
+    expect(native.toolboxOnlyInClone, isFalse);
+    expect(prefs.getBool('s.toolboxOnlyInClone'), isFalse);
+    expect(t.takeException(), isNull);
   });
 
   testWidgets('密码本可以直接添加、分组和删除', (t) async {
@@ -180,5 +248,37 @@ void main() {
     await t.tap(find.widgetWithText(FilledButton, '删除'));
     await settle(t, 30);
     expect(find.text('还没有账号'), findsOneWidget);
+  });
+
+  testWidgets('设置页精简为 4 张分组卡片，并保留备份与关于弹窗入口', (t) async {
+    final native = FakeNative();
+    native.install(t);
+    await t.binding.setSurfaceSize(const Size(411, 2000));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await t.pumpWidget(buildProviders(prefs, child: const MaterialApp(home: SettingsScreen())));
+    await settle(t);
+
+    expect(find.byType(SectionCard), findsNWidgets(4));
+    expect(find.text('核心功能'), findsOneWidget);
+    expect(find.text('权限与数据'), findsOneWidget);
+    expect(find.text('外观与显示'), findsOneWidget);
+    expect(find.text('更新与关于'), findsOneWidget);
+
+    await t.tap(find.text('备份与迁移'));
+    await settle(t, 20);
+    expect(find.text('导出配置到文件'), findsOneWidget);
+    expect(find.text('分享配置备份'), findsOneWidget);
+    expect(find.text('导入配置备份'), findsOneWidget);
+    expect(find.text('备份分身数据'), findsOneWidget);
+    expect(find.text('恢复分身数据'), findsOneWidget);
+    Navigator.of(t.element(find.text('导出配置到文件'))).pop();
+    await settle(t, 20);
+
+    await t.tap(find.text('关于与使用说明'));
+    await settle(t, 20);
+    expect(find.textContaining('所有数据仅存储于本机'), findsOneWidget);
+    expect(find.textContaining('长按桌面 → 小组件'), findsOneWidget);
   });
 }

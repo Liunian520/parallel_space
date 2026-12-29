@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- ProxyActivity 在 API 35 上的临时 opt-out。客户 Activity 不使用本主题。
+    <!-- ProxyActivity 在 API 35 上的临时 opt-out。必须保持 windowBackground 透明，
+         避免浮窗/应用内弹窗 Activity 盖出不透明白底。客户 Activity 不使用本主题。
          API 36 + targetSdk 36 时系统忽略 windowOptOutEdgeToEdgeEnforcement。 -->
     <style name="BTheme" parent="@android:style/Theme.Light.NoTitleBar">
-        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowDisablePreview">true</item>
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>

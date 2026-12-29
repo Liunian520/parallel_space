@@ -22,9 +22,13 @@ object A11yKeeper {
     fun adbCommand(ctx: Context) = "adb shell pm grant ${ctx.packageName} android.permission.WRITE_SECURE_SETTINGS"
 
     fun enabledInSettings(ctx: Context): Boolean = try {
-        val raw = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
-        raw.split(':').any { it.equals(flat(ctx), true) } &&
-            Settings.Secure.getInt(ctx.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
+        if (Settings.Secure.getInt(ctx.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1) {
+            false
+        } else {
+            val cn = ComponentName(ctx, ToolboxAccessibilityService::class.java)
+            val raw = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+            raw.split(':').any { ComponentName.unflattenFromString(it) == cn }
+        }
     } catch (_: Throwable) { false }
 
     /** 若有权限且当前未开，写回 Settings.Secure。返回是否做了恢复。 */
@@ -32,9 +36,10 @@ object A11yKeeper {
         return try {
             if (!canWriteSecure(ctx) || enabledInSettings(ctx)) return false
             val cr = ctx.contentResolver
-            val me = flat(ctx)
+            val cn = ComponentName(ctx, ToolboxAccessibilityService::class.java)
+            val me = cn.flattenToString()
             val raw = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
-            val list = raw.split(':').filter { it.isNotBlank() && !it.equals(me, true) } + me
+            val list = raw.split(':').filter { it.isNotBlank() && ComponentName.unflattenFromString(it) != cn } + me
             Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, list.joinToString(":"))
             Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
             ToolboxCrashLog.append(ctx, "INFO", "a11y auto-restored ($reason)")
@@ -88,6 +93,14 @@ object A11yKeeper {
         afterGrant(ctx, p.errorStream.bufferedReader().readText())
     } catch (t: Throwable) { "error:${t.message}" }
 
+    fun grantViaWirelessAdb(ctx: Context): String {
+        val res = WirelessAdbEngine.runArgv(
+            ctx,
+            arrayOf("pm", "grant", ctx.packageName, "android.permission.WRITE_SECURE_SETTINGS"),
+        )
+        return afterGrant(ctx, res.stderr.ifBlank { res.stdout })
+    }
+
     // ---------- Root ----------
     fun rootAvailable() = listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su", "/debug_ramdisk/su")
         .any { File(it).exists() } || (System.getenv("PATH") ?: "").split(':').any { File(it, "su").exists() }
@@ -123,6 +136,8 @@ object A11yKeeper {
     fun status(ctx: Context): Map<String, Any> = mapOf(
         "permanent" to canWriteSecure(ctx),
         "enabled" to (ToolboxAccessibilityService.instance != null || enabledInSettings(ctx)),
+        "wirelessAdbConnected" to WirelessAdbEngine.isConnected(),
+        "wirelessAdbPaired" to WirelessAdbEngine.isPaired(ctx),
         "shizukuInstalled" to shizukuInstalled(ctx),
         "shizukuRunning" to shizukuRunning(),
         "root" to rootAvailable(),

@@ -251,11 +251,18 @@ void main() {
   });
 
   group('SettingsStore', () {
-    test('旧默认标题「平行空间」升级迁移为 Alter Ego；自定义标题保留', () async {
+    test('旧默认标题「平行空间」及大小写变体升级迁移为 Alter Ego；自定义标题保留', () async {
       final legacy = await prefsWith({'s.title': '平行空间'});
       final st = SettingsStore(legacy);
       expect(st.spaceTitle, 'Alter Ego');
       expect(legacy.getString('s.title'), 'Alter Ego');
+
+      for (final oldName in const ['Parallel Space', 'AlterEgo', 'alter ego', 'parallel_space']) {
+        final p = await prefsWith({'s.title': oldName});
+        final migrated = SettingsStore(p);
+        expect(migrated.spaceTitle, 'Alter Ego');
+        expect(p.getString('s.title'), 'Alter Ego');
+      }
 
       final custom = await prefsWith({'s.title': '我的空间'});
       final st2 = SettingsStore(custom);
@@ -266,6 +273,8 @@ void main() {
       expect(st3.spaceTitle, 'Alter Ego');
 
       st3.applyBackup({'title': '平行空间'});
+      expect(st3.spaceTitle, 'Alter Ego');
+      st3.applyBackup({'title': 'AlterEgo'});
       expect(st3.spaceTitle, 'Alter Ego');
     });
 
@@ -380,10 +389,10 @@ void main() {
         async.flushMicrotasks();
         // 约 111 米（drive 13.9 m/s ≈ 8 秒走完）
         final r = MockRoute(id: 'r', name: 'r', points: const [GeoPoint(0, 0), GeoPoint(0, 0.001)], speed: SpeedMode.drive);
-        var ok = false;
-        l.startRoute(r, 'clone').then((v) => ok = v);
+        var res = MockResult.error;
+        l.startRoute(r, 'clone').then((v) => res = v);
         async.flushMicrotasks();
-        expect(ok, isTrue);
+        expect(res, MockResult.ok);
         expect(l.isPlaying, isTrue);
         async.elapse(const Duration(seconds: 3));
         final p1 = l.progress;

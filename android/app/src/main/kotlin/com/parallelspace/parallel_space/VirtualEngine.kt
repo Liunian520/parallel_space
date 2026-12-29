@@ -30,6 +30,21 @@ object VirtualEngine {
     @Volatile
     private var lastError: String? = null
 
+    private data class ReconcileCandidate(
+        val pkg: String,
+        val userId: Int,
+        var hasDisk: Boolean = false,
+        var hasEvidence: Boolean = false,
+    )
+
+    @Volatile
+    private var diskReconciled = false
+
+    @Volatile
+    private var reconcileAttempts = 0
+
+    private val reconcileLock = Any()
+
     val available: Boolean get() = ready
     val error: String? get() = lastError
 
@@ -46,6 +61,15 @@ object VirtualEngine {
             try { ClonePermissionFix.install() } catch (t: Throwable) { Log.w(TAG, "perm fix", t) }
             try { CloneWindowFix.install() } catch (t: Throwable) { Log.w(TAG, "window fix", t) }
             try { ClonePlatformCompat.install() } catch (t: Throwable) { Log.w(TAG, "platform compat", t) }
+            try { CloneActivityClientFix.install() } catch (t: Throwable) { Log.w(TAG, "act client fix", t) }
+            try { CloneProviderFix.install() } catch (t: Throwable) { Log.w(TAG, "provider fix", t) }
+            try { CloneViewBridge.install() } catch (t: Throwable) { Log.w(TAG, "view bridge", t) }
+            try { CloneLaunchDiag.install() } catch (t: Throwable) { Log.w(TAG, "launch diag", t) }
+            try { CloneLocationFix.install() } catch (t: Throwable) { Log.w(TAG, "location fix", t) }
+            try { ClonePrivacyFix.install() } catch (t: Throwable) { Log.w(TAG, "privacy fix", t) }
+            try { CloneLoginCompatFix.install() } catch (t: Throwable) { Log.w(TAG, "login compat fix", t) }
+            try { CloneUniversalBinderFix.install() } catch (t: Throwable) { Log.w(TAG, "ubinder fix", t) }
+            try { CloneEnvFix.install() } catch (t: Throwable) { Log.w(TAG, "env fix", t) }
             if (lastError?.startsWith("attach:") == true) lastError = null
         } catch (t: Throwable) {
             attachOk = false
@@ -63,6 +87,11 @@ object VirtualEngine {
         }
         try {
             BlackBoxCore.get().doCreate()
+            try { ClonePrivacyFix.install() } catch (t: Throwable) { Log.w(TAG, "privacy fix create", t) }
+            try { CloneLoginCompatFix.onProcessCreated() } catch (t: Throwable) { Log.w(TAG, "login compat create", t) }
+            try { CloneUniversalBinderFix.onProcessCreated() } catch (t: Throwable) { Log.w(TAG, "ubinder create", t) }
+            try { CloneViewBridge.onProcessCreated() } catch (t: Throwable) { Log.w(TAG, "view bridge create", t) }
+            try { CloneFreeformLauncher.installServerHook() } catch (t: Throwable) { Log.w(TAG, "freeform hook", t) }
             ready = true
             lastError = null
             Log.i(TAG, "BlackBox ready")
@@ -79,11 +108,131 @@ object VirtualEngine {
      */
     fun retry(ctx: Context): Map<String, Any?> {
         if (!ready) {
+            diskReconciled = false
+            reconcileAttempts = 0
             val base = ctx.applicationContext ?: ctx
             if (!attachOk) attach(base)
             if (attachOk) create(base)
         }
         return status()
+    }
+
+    /**
+     * 系统大版本升级后，Bcore 的 package.conf Parcel 反序列化可能失败并删除 app 登记目录，
+     * 但用户数据目录或界面名单 / 名称 / 快捷方式仍在。
+     * 在引擎就绪后原地补登记（CreateUserExecutor 只删 lib、保留用户数据）并记录诊断摘要。
+     */
+    fun reconcileDiskOrphans(ctx: Context): Int {
+        synchronized(reconcileLock) {
+            if (!ready || diskReconciled || reconcileAttempts >= 3) return 0
+            val pmOk = try { BlackBoxCore.get().getService("package_manager") != null } catch (_: Throwable) { false }
+            if (!pmOk) return 0
+            reconcileAttempts++
+            var restored = 0
+            val (_, users) = readUserIds()
+            var listedBefore = 0
+            for (u in users.ifEmpty { listOf(USER) }) {
+                try {
+                    listedBefore += BlackBoxCore.get().getInstalledPackages(0, u)
+                        .count { it.packageName != null && it.packageName != BlackBoxCore.getHostPkg() }
+                } catch (_: Throwable) {
+                }
+            }
+            try {
+                ToolboxCrashLog.append(
+                    ctx,
+                    "INFO",
+                    "reconcile#$reconcileAttempts start ${engineDiag()} listedBefore=$listedBefore ${CloneRecovery.inspectStorage(ctx)}",
+                )
+            } catch (_: Throwable) {
+            }
+
+            val candidates = LinkedHashMap<String, ReconcileCandidate>()
+            fun ensureCandidate(pkg: String, userId: Int): ReconcileCandidate {
+                val key = "$pkg#$userId"
+                return candidates.getOrPut(key) { ReconcileCandidate(pkg, userId) }
+            }
+            try {
+                for (d in CloneRecovery.scanDiskClones(ctx)) {
+                    ensureCandidate(d.pkg, d.userId).hasDisk = true
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "scanDiskClones", t)
+            }
+            try {
+                for (s in CloneRecovery.scanSavedClones(ctx)) {
+                    ensureCandidate(s.pkg, s.userId).hasEvidence = true
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "scanSavedClones", t)
+            }
+            try {
+                for (item in CloneRecovery.scan(ctx)) {
+                    val pkg = item["pkg"] as? String ?: continue
+                    val uid = (item["userId"] as? Number)?.toInt() ?: continue
+                    ensureCandidate(pkg, uid).hasEvidence = true
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "CloneRecovery.scan", t)
+            }
+
+            for (c in candidates.values) {
+                val installed = isCloned(c.pkg, c.userId)
+                val (hostOk, hostErr) = checkHostPackage(ctx, c.pkg)
+                if (!CloneRetention.shouldReconcileEvidenceClone(ready, installed, hostOk, c.hasDisk, listedBefore, c.hasEvidence)) {
+                    try {
+                        ToolboxCrashLog.append(
+                            ctx,
+                            "INFO",
+                            "reconcile skip pkg=${c.pkg} userId=${c.userId} disk=${c.hasDisk} ev=${c.hasEvidence} installed=$installed hostOk=$hostOk hostErr=$hostErr",
+                        )
+                    } catch (_: Throwable) {
+                    }
+                    continue
+                }
+                val res = try {
+                    clone(c.pkg, c.userId)
+                } catch (t: Throwable) {
+                    mapOf("r" to "error", "detail" to describe(t))
+                }
+                val nowInstalled = isCloned(c.pkg, c.userId)
+                if (res["r"] == "ok") restored++
+                try {
+                    ToolboxCrashLog.append(
+                        ctx,
+                        "INFO",
+                        "reconcile clone pkg=${c.pkg} userId=${c.userId} disk=${c.hasDisk} ev=${c.hasEvidence} r=${res["r"]} nowInstalled=$nowInstalled detail=${res["detail"]}",
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            if (pmOk) diskReconciled = true
+            return restored
+        }
+    }
+
+    private fun checkHostPackage(ctx: Context, pkg: String): Pair<Boolean, String> = try {
+        ctx.packageManager.getApplicationInfo(pkg, 0)
+        true to "ok"
+    } catch (t: Throwable) {
+        false to "${t.javaClass.simpleName}:${t.message ?: ""}"
+    }
+
+    private fun hasHostPackage(ctx: Context, pkg: String): Boolean = checkHostPackage(ctx, pkg).first
+
+    private fun engineDiag(): String {
+        val svcAvail = try {
+            BlackBoxCore.get().areServicesAvailable().toString()
+        } catch (t: Throwable) {
+            "err:${t.javaClass.simpleName}"
+        }
+        val pmBinder = try {
+            (BlackBoxCore.get().getService("package_manager") != null).toString()
+        } catch (t: Throwable) {
+            "err:${t.javaClass.simpleName}"
+        }
+        val (known, users) = readUserIds()
+        return "sdk=${android.os.Build.VERSION.SDK_INT} ready=$ready svcAvail=$svcAvail pmBinder=$pmBinder usersKnown=$known users=$users"
     }
 
     /** 带上 cause，避免 ART 把失败的 <clinit> 收成一句 NoClassDefFoundError: BlackBoxCore。 */
@@ -225,9 +374,14 @@ object VirtualEngine {
                 return mapOf("r" to "ok", "detail" to "already", "userId" to target)
             }
             ensureUser(target)
-            val result: InstallResult = BlackBoxCore.get().installPackageAsUser(pkg, target)
-            if (result.success) mapOf("r" to "ok", "detail" to (result.packageName ?: pkg), "userId" to target)
-            else mapOf(
+            val result: InstallResult? = BlackBoxCore.get().installPackageAsUser(pkg, target)
+            if (result == null) {
+                return mapOf("r" to "error", "detail" to "installPackageAsUser returned null", "userId" to target)
+            }
+            if (result.success) {
+                appCtx?.let { runCatching { CloneSplitApkFix.syncAndInspect(it, pkg) } }
+                mapOf("r" to "ok", "detail" to (result.packageName ?: pkg), "userId" to target)
+            } else mapOf(
                 "r" to "rejected",
                 "detail" to (result.msg ?: "install failed — 该应用可能无法在当前系统上虚拟化"),
                 "userId" to target,
@@ -242,15 +396,81 @@ object VirtualEngine {
      * 不读取默认分身；省略时仍是 user 0，和升级前一样。
      */
     fun launch(pkg: String, userId: Int = USER): Map<String, Any?> {
-        if (!ready) return mapOf("r" to "engine_unavailable", "detail" to (lastError ?: "not ready"))
+        if (userId < 0) {
+            return mapOf("r" to "error", "detail" to "无效的分身编号")
+        }
+        if (!ready) {
+            appCtx?.let {
+                try {
+                    ToolboxCrashLog.append(it, "WARN", "launch engine_unavailable pkg=$pkg userId=$userId err=$lastError")
+                } catch (_: Throwable) {
+                }
+            }
+            return mapOf("r" to "engine_unavailable", "detail" to (lastError ?: "not ready"))
+        }
         return try {
-            if (!BlackBoxCore.get().isInstalled(pkg, userId)) {
-                return mapOf("r" to "not_found", "detail" to "not cloned")
+            val ctx = appCtx
+            var installed = BlackBoxCore.get().isInstalled(pkg, userId)
+            if (!installed) {
+                val (hostOk, hostErr) = if (ctx != null) checkHostPackage(ctx, pkg) else (false to "no_ctx")
+                if (ctx != null) {
+                    try {
+                        ToolboxCrashLog.append(
+                            ctx,
+                            "WARN",
+                            "launch absent pkg=$pkg userId=$userId ${engineDiag()} hostOk=$hostOk hostErr=$hostErr",
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (CloneRetention.shouldAutoRecloneOnLaunch(ready, false, hostOk)) {
+                    val re = clone(pkg, userId)
+                    installed = try {
+                        BlackBoxCore.get().isInstalled(pkg, userId)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (ctx != null) {
+                        try {
+                            ToolboxCrashLog.append(
+                                ctx,
+                                "INFO",
+                                "launch auto_reclone pkg=$pkg userId=$userId r=${re["r"]} nowInstalled=$installed detail=${re["detail"]}",
+                            )
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    if (!installed) {
+                        return mapOf(
+                            "r" to "error",
+                            "detail" to "自动补登记失败(${re["r"]}): ${re["detail"] ?: "engine_absent"}",
+                        )
+                    }
+                } else {
+                    return mapOf("r" to "not_found", "detail" to "not cloned ($hostErr)")
+                }
+            }
+            if (ctx != null) {
+                try {
+                    val envSummary = CloneSplitApkFix.syncAndInspect(ctx, pkg)
+                    ToolboxCrashLog.append(ctx, "INFO", "launch_env pkg=$pkg u=$userId $envSummary")
+                } catch (_: Throwable) {
+                }
             }
             val ok = BlackBoxCore.get().launchApk(pkg, userId)
+            if (ctx != null) {
+                try {
+                    ToolboxCrashLog.append(ctx, "INFO", "launch launchApk pkg=$pkg userId=$userId ok=$ok")
+                } catch (_: Throwable) {
+                }
+            }
             if (ok) {
                 try {
-                    appCtx?.let { ToolboxController.onCloneLaunched(it, pkg, userId) }
+                    ctx?.let { ToolboxController.onCloneLaunched(it, pkg, userId) }
+                } catch (_: Throwable) {
+                }
+                try {
+                    ctx?.let { CloneAutoMacroRunner.onCloneLaunched(it, pkg, userId) }
                 } catch (_: Throwable) {
                 }
                 mapOf("r" to "ok")
@@ -258,6 +478,12 @@ object VirtualEngine {
                 mapOf("r" to "error", "detail" to "launchApk returned false")
             }
         } catch (t: Throwable) {
+            appCtx?.let {
+                try {
+                    ToolboxCrashLog.append(it, "ERROR", "launch exception pkg=$pkg userId=$userId", t)
+                } catch (_: Throwable) {
+                }
+            }
             mapOf("r" to "error", "detail" to "${t.javaClass.simpleName}: ${t.message}")
         }
     }
@@ -281,7 +507,10 @@ object VirtualEngine {
         return try {
             val target = if (userId < 0) 0 else userId
             ensureUser(target)
-            val result: InstallResult = BlackBoxCore.get().installPackageAsUser(apk, target)
+            val result: InstallResult? = BlackBoxCore.get().installPackageAsUser(apk, target)
+            if (result == null) {
+                return mapOf("r" to "error", "detail" to "installPackageAsUser returned null", "userId" to target)
+            }
             if (result.success) mapOf("r" to "ok", "detail" to (result.packageName ?: apk.name), "userId" to target)
             else mapOf(
                 "r" to "rejected",

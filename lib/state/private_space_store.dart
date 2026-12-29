@@ -113,6 +113,16 @@ class PrivateSpaceStore extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  /// 在执行系统级鉴权（如分身生物识别锁）期间阻止后台自动锁误锁私密空间。
+  Future<T> runWithAuthGuard<T>(Future<T> Function() fn) async {
+    _authInProgress = true;
+    try {
+      return await fn();
+    } finally {
+      _authInProgress = false;
+    }
+  }
+
   /// 生物识别解锁；失败/不可用返回 false，由界面回退到 PIN。
   Future<bool> unlockWithBiometrics() async {
     if (!biometricEnabled || !hasPin || _authInProgress) return false;

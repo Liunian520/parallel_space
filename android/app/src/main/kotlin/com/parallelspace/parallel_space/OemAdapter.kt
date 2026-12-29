@@ -84,6 +84,7 @@ object OemAdapter {
         when {
             prop("ro.mi.os.version.name").isNotEmpty() || prop("ro.mi.os.version.code").isNotEmpty() -> "hyperos"
             prop("ro.miui.ui.version.name").isNotEmpty() -> "miui"
+            maker("xiaomi", "redmi", "poco") -> if (Build.VERSION.SDK_INT >= 34) "hyperos" else "miui"
             maker("meizu") || prop("ro.build.display.id").contains("Flyme", true) ||
                 prop("ro.flyme.version.id").isNotEmpty() -> "flyme"
             maker("honor") || prop("ro.build.version.magic").isNotEmpty() ||
@@ -257,7 +258,7 @@ object OemAdapter {
             Family.XIAOMI to "overlay" -> "设置 → 应用设置 → 应用管理 → Alter Ego → 权限管理 → 显示悬浮窗"
             Family.XIAOMI to "accessibility" -> "设置 → 更多设置 → 无障碍 → 已下载的应用 / 已安装的服务 → Alter Ego"
             Family.XIAOMI to "autostart" -> "设置 → 应用设置 → 授权管理 → 自启动管理 → 允许 Alter Ego"
-            Family.XIAOMI to "battery" -> "设置 → 电池 → 应用电量管理管理 → Alter Ego → 无限制"
+            Family.XIAOMI to "battery" -> "设置 → 电池 → 应用电量管理 → Alter Ego → 无限制"
             Family.XIAOMI to "shortcut" -> "设置 → 应用设置 → 应用管理 → Alter Ego → 权限管理 → 桌面快捷方式"
             Family.HUAWEI to "overlay", Family.HONOR to "overlay" -> "设置 → 应用和服务 → 应用管理 → Alter Ego → 权限 → 悬浮窗（或「在其他应用上层显示」）"
             Family.HUAWEI to "accessibility", Family.HONOR to "accessibility" -> "设置 → 辅助功能 → 无障碍 → 已安装的服务 → Alter Ego；开关是灰的先到应用详情右上角「⋮ → 允许受限制的设置」"
@@ -630,12 +631,16 @@ object OemAdapter {
         A11yKeeper.ensure(ctx, "check")
         return try {
             val cn = ComponentName(ctx, ToolboxAccessibilityService::class.java)
-            val flat = cn.flattenToString()
-            val raw = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
-            if (raw.split(':').any { it.equals(flat, true) }) return true
+            if (Settings.Secure.getInt(ctx.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1) {
+                val raw = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+                if (raw.split(':').any { ComponentName.unflattenFromString(it) == cn }) return true
+            }
             val am = ctx.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
             am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-                .any { it.resolveInfo.serviceInfo?.name == ToolboxAccessibilityService::class.java.name }
+                .any {
+                    val si = it.resolveInfo.serviceInfo
+                    si?.packageName == ctx.packageName && si.name == ToolboxAccessibilityService::class.java.name
+                }
         } catch (_: Throwable) {
             false
         }
@@ -693,34 +698,77 @@ object OemAdapter {
         platformCheck(),
     )
 
+    /** 从云端热更新同步下来的当前机型规则构造前置 Intent（优先尝试，失败无缝回落内置规则）。 */
+    fun cloudRuleIntents(ctx: Context, checkId: String): List<Intent> {
+        val rules = try {
+            OemCompatRuleFile.getRules(ctx.filesDir, family.name, checkId)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        if (rules.isEmpty()) return emptyList()
+        val p = ctx.packageName
+        return rules.mapNotNull { r ->
+            try {
+                when (r.type) {
+                    "component" -> Intent().setComponent(ComponentName(r.pkg, r.cls))
+                        .putExtra("packageName", p)
+                        .putExtra("package_name", p)
+                        .putExtra("extra_pkgname", p)
+                        .putExtra("packagename", p)
+                    "action" -> {
+                        val i = Intent(r.action)
+                        if (r.pkg.isNotEmpty()) i.setPackage(r.pkg)
+                        if (checkId == "overlay" || checkId == "battery" || checkId == "oem-battery") {
+                            i.data = "package:$p".toUri()
+                        }
+                        if (checkId == "notification") {
+                            i.putExtra(Settings.EXTRA_APP_PACKAGE, p)
+                        }
+                        i
+                    }
+                    else -> null
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
     /** 打开对应设置页。每条路径都在 [launchFirst] 里逐个 try。失败时附带手动路径。 */
     fun openCheck(act: Activity, id: String): String {
+        val cloud = cloudRuleIntents(act, id)
         val r = when (id) {
-            "overlay" -> launchFirstDetailed(act, overlayIntents(act), "overlay")
+            "overlay" -> launchFirstDetailed(act, cloud + overlayIntents(act), "overlay")
             "accessibility" -> {
                 when (val c = A11yJump.open(act, forceServicePage = true)) {
                     "error" -> OpenResult("error", manualHint("accessibility"))
                     else -> OpenResult(if (c == "details") "rom" else c)
                 }
             }
-            "notification" -> launchFirstDetailed(act, notificationIntents(act), "notification")
-            "battery", "battery-whitelist" -> openBatteryWhitelist(act)
-            "oem-battery" -> openOemBattery(act)
+            "notification" -> launchFirstDetailed(act, cloud + notificationIntents(act), "notification")
+            "battery", "battery-whitelist" -> {
+                if (cloud.isNotEmpty()) launchFirstDetailed(act, cloud + listOf(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)), "battery")
+                else openBatteryWhitelist(act)
+            }
+            "oem-battery" -> {
+                if (cloud.isNotEmpty()) launchFirstDetailed(act, cloud + batteryOemIntents(act) + Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), "battery")
+                else openOemBattery(act)
+            }
             "autostart" -> {
-                val opened = launchFirstDetailed(act, autoStartIntents(act), "autostart")
+                val opened = launchFirstDetailed(act, cloud + autoStartIntents(act), "autostart")
                 if (family == Family.SAMSUNG && opened.code == "rom") {
                     OpenResult("rom", "已打开电池相关设置。请自己确认，打开不等于已允许。")
                 } else {
                     opened
                 }
             }
-            "popup" -> launchFirstDetailed(act, popupIntents(act), "popup")
+            "popup" -> launchFirstDetailed(act, cloud + popupIntents(act), "popup")
             "shortcut" -> launchFirstDetailed(
                 act,
-                shortcutPermissionIntents(act).ifEmpty { listOf(details(act)) },
+                (cloud + shortcutPermissionIntents(act)).ifEmpty { listOf(details(act)) },
                 "shortcut",
             )
-            "lock" -> launchFirstDetailed(act, listOf(Intent(Settings.ACTION_SECURITY_SETTINGS)), "lock")
+            "lock" -> launchFirstDetailed(act, cloud + listOf(Intent(Settings.ACTION_SECURITY_SETTINGS)), "lock")
             else -> OpenResult("none")
         }
         // Flutter 侧用 "code|说明"。说明可以是手动路径，也可以是打开了哪一页。
@@ -932,6 +980,7 @@ object OemAdapter {
         if (sdk >= 34) notes += "Android 14 起前台服务必须声明类型，本应用使用 specialUse"
         if (sdk >= 35) notes += "Android 15 限制从后台启动界面和前台服务，工具箱只在你打开分身时启动"
         if (sdk >= 36) notes += "Android 16 继续使用显式 Intent 和不可变 PendingIntent"
+        if (sdk >= 37) notes += "Android 17（含 HyperOS 4.0）已启用 IServiceConnection 4 参数与升级后分身自愈补丁"
         val page = try {
             android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE)
         } catch (_: Throwable) {

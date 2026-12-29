@@ -46,3 +46,14 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local agent credentials (never commit)
+scripts/*.local.ps1
+
+# Local release APK builds & backup artifacts (never commit)
+*.apk
+/dist/
+*.bak
+*.bak-*
+hs_err_pid*.log
+

@@ -73,9 +73,11 @@ object Shortcuts {
         if (!ShortcutManagerCompat.isRequestPinShortcutSupported(ctx)) {
             return r(if (OemAdapter.shortcutNeedsPermission) "perm_denied" else "unsupported")
         }
+        val cleanLabel = label.trim().ifEmpty { pkg }
+        val safeLabel = cleanLabel.take(24)
         val info = ShortcutInfoCompat.Builder(ctx, sid)
-            .setShortLabel(label.take(24))
-            .setLongLabel(label)
+            .setShortLabel(safeLabel)
+            .setLongLabel(cleanLabel)
             .setIcon(icon(ctx, pkg, ICON_PX))
             .setIntent(trampolineIntent(ctx, cloneId, pkg))
             .build()
@@ -93,11 +95,12 @@ object Shortcuts {
 
     /** 国产启动器仍支持的旧式广播（Android 8+ 的原生启动器会忽略）。 */
     fun pinLegacy(ctx: Context, cloneId: String, pkg: String, label: String): String {
+        val safeLabel = label.trim().ifEmpty { pkg }.take(24)
         val bmp = iconBitmap(ctx, pkg, 144)
         @Suppress("DEPRECATION")
         val i = Intent("com.android.launcher.action.INSTALL_SHORTCUT")
             .putExtra(Intent.EXTRA_SHORTCUT_INTENT, trampolineIntent(ctx, cloneId, pkg))
-            .putExtra(Intent.EXTRA_SHORTCUT_NAME, label)
+            .putExtra(Intent.EXTRA_SHORTCUT_NAME, safeLabel)
             .putExtra("duplicate", false)
         @Suppress("DEPRECATION")
         if (bmp != null) {
@@ -105,8 +108,12 @@ object Shortcuts {
         } else {
             i.putExtra(Intent.EXTRA_SHORTCUT_ICON_RESOURCE, Intent.ShortcutIconResource.fromContext(ctx, R.mipmap.ic_launcher))
         }
-        ctx.sendBroadcast(i)
-        return "sent"
+        return try {
+            ctx.sendBroadcast(i)
+            "sent"
+        } catch (_: Throwable) {
+            "error"
+        }
     }
 
     /** 打开本 ROM 的“桌面快捷方式”权限页（回退到应用详情）。 */
@@ -136,13 +143,33 @@ class ShortcutTrampolineActivity : Activity() {
         val id = intent?.getStringExtra(MainActivity.EXTRA_CLONE_ID)
         val userId = CloneId.userId(id)
         val direct = pkg != null && CloneGate.canLaunchDirectly(this, pkg, id)
-        val ok = direct && launchClone(pkg!!, userId)
-        if (!ok) {
-            val fwd = MainActivity.cloneLaunchIntent(this, id ?: (pkg?.let { "w:$it" } ?: ""))
-            if (Build.VERSION.SDK_INT >= 34) fwd.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            startActivity(fwd)
+        if (!direct) {
+            forwardToMain(id, pkg)
+            finish()
+            return
         }
-        finish()
+        val targetPkg = pkg!!
+        Thread({
+            val ok = try {
+                launchClone(targetPkg, userId)
+            } catch (_: Throwable) {
+                false
+            }
+            runOnUiThread {
+                if (!ok && !isDestroyed) {
+                    forwardToMain(id, targetPkg)
+                }
+                if (!isFinishing && !isDestroyed) {
+                    finish()
+                }
+            }
+        }, "shortcut-launch").start()
+    }
+
+    private fun forwardToMain(id: String?, pkg: String?) {
+        val fwd = MainActivity.cloneLaunchIntent(this, id ?: (pkg?.let { "w:$it" } ?: ""))
+        if (Build.VERSION.SDK_INT >= 34) fwd.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        startActivity(fwd)
     }
 
     /** 只用快捷方式上的 userId，不改去该应用的默认分身。 */
@@ -162,13 +189,18 @@ object CloneGate {
         val start = raw.indexOf('[')
         if (start < 0) return false
         val arr = JSONArray(raw.substring(start))
+        val targetUid = CloneId.of(pkg, CloneId.userId(id))
         var res = false
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             if (o.optString("pkg") != pkg) continue
-            // 多实例：有 id 时只看这个实例
-            if (!id.isNullOrBlank() && o.optString("uid").isNotBlank() && o.optString("uid") != id) continue
-            res = !o.optBoolean("fp") && !o.optBoolean("pw") && !o.optBoolean("priv") && !o.optBoolean("frozen")
+            val entryUid = o.optString("uid").ifBlank { CloneId.of(pkg, o.optInt("u", 0)) }
+            if (entryUid != targetUid) continue
+            res = !o.optBoolean("fp") &&
+                !o.optBoolean("pw") &&
+                !o.optBoolean("priv") &&
+                !o.optBoolean("frozen") &&
+                !o.optBoolean("eph")
             break
         }
         res

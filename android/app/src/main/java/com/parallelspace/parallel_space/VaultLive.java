@@ -17,8 +17,13 @@ public final class VaultLive {
         public final String user;
         public final String pass;
         public final String note;
+        public final String totp;
 
         public Row(String id, String pkg, String clone, String label, String user, String pass, String note) {
+            this(id, pkg, clone, label, user, pass, note, "");
+        }
+
+        public Row(String id, String pkg, String clone, String label, String user, String pass, String note, String totp) {
             this.id = id == null ? "" : id;
             this.pkg = pkg == null ? "" : pkg;
             this.clone = clone == null ? "" : clone;
@@ -26,6 +31,7 @@ public final class VaultLive {
             this.user = user == null ? "" : user;
             this.pass = pass == null ? "" : pass;
             this.note = note == null ? "" : note;
+            this.totp = totp == null ? "" : totp;
         }
 
         boolean same(Row other) {
@@ -36,7 +42,8 @@ public final class VaultLive {
                 && label.equals(other.label)
                 && user.equals(other.user)
                 && pass.equals(other.pass)
-                && note.equals(other.note);
+                && note.equals(other.note)
+                && totp.equals(other.totp);
         }
     }
 
@@ -54,11 +61,13 @@ public final class VaultLive {
         public final boolean missing;
         public final String user;
         public final String pass;
+        public final String totp;
 
-        private Fill(boolean missing, String user, String pass) {
+        private Fill(boolean missing, String user, String pass, String totp) {
             this.missing = missing;
             this.user = user == null ? "" : user;
             this.pass = pass == null ? "" : pass;
+            this.totp = totp == null ? "" : totp;
         }
     }
 
@@ -82,6 +91,9 @@ public final class VaultLive {
     }
 
     public static Decision onField(List<Row> live, String id, String which) {
+        if ("totp".equals(which) || "otp".equals(which)) {
+            return onTotp(live, id, System.currentTimeMillis() / 1000L);
+        }
         Row found = find(live, id);
         if (found == null) return new Decision(Action.MISSING, "");
         boolean account = "user".equals(which) || "username".equals(which) || "account".equals(which);
@@ -90,10 +102,19 @@ public final class VaultLive {
         return new Decision(Action.COPY, text);
     }
 
+    public static Decision onTotp(List<Row> live, String id, long epochSeconds) {
+        Row found = find(live, id);
+        if (found == null) return new Decision(Action.MISSING, "");
+        if (found.totp.isEmpty()) return new Decision(Action.EMPTY, "");
+        TotpEngine.Code code = TotpEngine.generate(found.totp, epochSeconds);
+        if (code == null || code.code.isEmpty()) return new Decision(Action.EMPTY, "");
+        return new Decision(Action.COPY, code.code);
+    }
+
     public static Fill onFill(List<Row> live, String id) {
         Row found = find(live, id);
-        if (found == null) return new Fill(true, "", "");
-        return new Fill(false, found.user, found.pass);
+        if (found == null) return new Fill(true, "", "", "");
+        return new Fill(false, found.user, found.pass, found.totp);
     }
 
     private static Row find(List<Row> live, String id) {

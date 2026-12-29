@@ -1,14 +1,8 @@
 package com.parallelspace.parallel_space;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -102,46 +96,34 @@ public final class CloneNotificationIndex {
         return sb.toString();
     }
 
+    @SuppressWarnings("unchecked")
     public static Map<String, List<Posted>> parse(String json) {
         if (json == null) throw new IllegalArgumentException("empty");
+        Object parsed = CloneSandboxMcpPolicy.parseJson(json);
+        if (!(parsed instanceof Map)) throw new IllegalArgumentException("root");
+        Map<String, Object> root = (Map<String, Object>) parsed;
+        Object clonesObj = root.get("clones");
         Map<String, List<Posted>> out = new LinkedHashMap<String, List<Posted>>();
-        int clones = json.indexOf("\"clones\"");
-        if (clones < 0) return out;
-        int brace = json.indexOf('{', clones);
-        if (brace < 0) throw new IllegalArgumentException("clones");
-        int i = brace + 1;
-        while (i < json.length()) {
-            while (i < json.length() && json.charAt(i) <= ' ') i++;
-            if (i < json.length() && json.charAt(i) == '}') break;
-            if (json.charAt(i) != '"') throw new IllegalArgumentException("key");
-            String key = readString(json, i);
-            i = endOfString(json, i);
-            while (i < json.length() && json.charAt(i) != '[') i++;
-            if (i >= json.length()) throw new IllegalArgumentException("array");
-            int end = json.indexOf(']', i);
-            if (end < 0) throw new IllegalArgumentException("array");
-            String body = json.substring(i + 1, end);
-            List<Posted> list = new ArrayList<Posted>();
-            int p = 0;
-            while (p < body.length()) {
-                int tagKey = body.indexOf("\"tag\"", p);
-                if (tagKey < 0) break;
-                int q = body.indexOf('"', body.indexOf(':', tagKey) + 1);
-                String tag = readString(body, q);
-                int idKey = body.indexOf("\"id\"", q);
-                if (idKey < 0) throw new IllegalArgumentException("id");
-                int n = body.indexOf(':', idKey) + 1;
-                while (n < body.length() && body.charAt(n) <= ' ') n++;
-                int n2 = n;
-                if (n2 < body.length() && (body.charAt(n2) == '-' || body.charAt(n2) == '+')) n2++;
-                while (n2 < body.length() && body.charAt(n2) >= '0' && body.charAt(n2) <= '9') n2++;
-                int id = Integer.parseInt(body.substring(n, n2));
+        if (clonesObj == null) return out;
+        if (!(clonesObj instanceof Map)) throw new IllegalArgumentException("clones");
+        Map<String, Object> clonesMap = (Map<String, Object>) clonesObj;
+        for (Map.Entry<String, Object> e : clonesMap.entrySet()) {
+            String key = e.getKey();
+            if (key == null) continue;
+            if (!(e.getValue() instanceof List)) throw new IllegalArgumentException("array");
+            List<Object> arr = (List<Object>) e.getValue();
+            List<Posted> list = new ArrayList<Posted>(arr.size());
+            for (Object item : arr) {
+                if (!(item instanceof Map)) throw new IllegalArgumentException("item");
+                Map<String, Object> m = (Map<String, Object>) item;
+                Object tagObj = m.get("tag");
+                Object idObj = m.get("id");
+                if (!(idObj instanceof Number)) throw new IllegalArgumentException("id");
+                String tag = tagObj instanceof String ? (String) tagObj : "";
+                int id = ((Number) idObj).intValue();
                 list.add(new Posted(tag, id));
-                p = n2;
             }
             if (!list.isEmpty()) out.put(key, list);
-            i = end + 1;
-            while (i < json.length() && (json.charAt(i) == ',' || json.charAt(i) <= ' ')) i++;
         }
         return out;
     }
@@ -154,114 +136,90 @@ public final class CloneNotificationIndex {
         mutate(filesDir, CloneNotificationPolicy.key(pkg, userId), systemTag, 0, false);
     }
 
-    public static List<Posted> peek(File filesDir, String pkg, int userId) {
-        synchronized (LOCK) {
-            return list(read(filesDir), keyOf(pkg, userId));
-        }
+    public static List<Posted> peek(final File filesDir, final String pkg, final int userId) {
+        if (filesDir == null) return Collections.emptyList();
+        return FileIoCompat.withFileLock(lockFile(filesDir), new FileIoCompat.LockAction<List<Posted>>() {
+            @Override
+            public List<Posted> run() {
+                synchronized (LOCK) {
+                    Loaded loaded = read(filesDir);
+                    if (!loaded.ok) return Collections.emptyList();
+                    return list(loaded.all, keyOf(pkg, userId));
+                }
+            }
+        });
     }
 
     /** 取出并清空这个分身的记录。其他分身的记录还在。 */
-    public static List<Posted> take(File filesDir, String pkg, int userId) {
-        final List<List<Posted>> out = new ArrayList<List<Posted>>();
-        out.add(Collections.<Posted>emptyList());
-        withFileLock(filesDir, new Runnable() {
+    public static List<Posted> take(final File filesDir, final String pkg, final int userId) {
+        if (filesDir == null) return Collections.emptyList();
+        return FileIoCompat.withFileLock(lockFile(filesDir), new FileIoCompat.LockAction<List<Posted>>() {
             @Override
-            public void run() {
-                Map<String, List<Posted>> all = read(filesDir);
-                String key = CloneNotificationPolicy.key(pkg, userId);
-                out.set(0, clear(all, key));
-                write(filesDir, all);
+            public List<Posted> run() {
+                synchronized (LOCK) {
+                    Loaded loaded = read(filesDir);
+                    if (!loaded.ok) return Collections.emptyList();
+                    String key = CloneNotificationPolicy.key(pkg, userId);
+                    List<Posted> taken = clear(loaded.all, key);
+                    write(filesDir, loaded.all);
+                    return taken;
+                }
             }
         });
-        return out.get(0);
     }
 
     private static String keyOf(String pkg, int userId) {
         return CloneNotificationPolicy.key(pkg, userId);
     }
 
-    private static void mutate(File filesDir, String key, String tag, final int id, final boolean add) {
+    private static File lockFile(File filesDir) {
+        return filesDir == null ? null : new File(filesDir, FILE_NAME + ".lock");
+    }
+
+    private static void mutate(final File filesDir, final String key, final String tag, final int id, final boolean add) {
         if (filesDir == null || key == null || key.startsWith("#")) return;
-        final String lockKey = key;
-        final String lockTag = tag;
-        withFileLock(filesDir, new Runnable() {
+        FileIoCompat.withFileLock(lockFile(filesDir), new FileIoCompat.LockAction<Void>() {
             @Override
-            public void run() {
-                Map<String, List<Posted>> all = read(filesDir);
-                if (add) add(all, lockKey, lockTag, id);
-                else remove(all, lockKey, lockTag);
-                write(filesDir, all);
+            public Void run() {
+                synchronized (LOCK) {
+                    Loaded loaded = read(filesDir);
+                    if (!loaded.ok) return null;
+                    if (add) add(loaded.all, key, tag, id);
+                    else remove(loaded.all, key, tag);
+                    write(filesDir, loaded.all);
+                    return null;
+                }
             }
         });
     }
 
-    /**
-     * 分身进程和宿主进程都会改这份记录。synchronized 只挡住本进程；
-     * 文件锁让两个进程的读-改-写不会互相覆盖。锁失败时仍在本进程锁里写入。
-     */
-    private static void withFileLock(File filesDir, Runnable body) {
-        synchronized (LOCK) {
-            if (filesDir == null) return;
-            if (!filesDir.exists() && !filesDir.mkdirs() && !filesDir.isDirectory()) return;
-            File lockFile = new File(filesDir, FILE_NAME + ".lock");
-            FileChannel channel = null;
-            FileLock lock = null;
-            try {
-                channel = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                lock = channel.lock();
-                body.run();
-            } catch (IOException e) {
-                body.run();
-            } finally {
-                if (lock != null) {
-                    try {
-                        lock.release();
-                    } catch (IOException ignored) {
-                    }
-                }
-                if (channel != null) {
-                    try {
-                        channel.close();
-                    } catch (IOException ignored) {
-                    }
-                }
-            }
+    private static final class Loaded {
+        final boolean ok;
+        final Map<String, List<Posted>> all;
+
+        Loaded(boolean ok, Map<String, List<Posted>> all) {
+            this.ok = ok;
+            this.all = all;
         }
     }
 
-    private static Map<String, List<Posted>> read(File filesDir) {
+    private static Loaded read(File filesDir) {
         File f = new File(filesDir, FILE_NAME);
-        if (!f.isFile()) return new LinkedHashMap<String, List<Posted>>();
+        if (!f.isFile()) return new Loaded(true, new LinkedHashMap<String, List<Posted>>());
         try {
-            String text = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
-            if (text.trim().isEmpty()) return new LinkedHashMap<String, List<Posted>>();
-            return parse(text);
-        } catch (RuntimeException e) {
-            return new LinkedHashMap<String, List<Posted>>();
-        } catch (IOException e) {
-            return new LinkedHashMap<String, List<Posted>>();
+            String text = new String(FileIoCompat.readAllBytes(f), StandardCharsets.UTF_8);
+            if (text.trim().isEmpty()) return new Loaded(true, new LinkedHashMap<String, List<Posted>>());
+            return new Loaded(true, parse(text));
+        } catch (Throwable ignored) {
+            return new Loaded(false, new LinkedHashMap<String, List<Posted>>());
         }
     }
 
     private static void write(File filesDir, Map<String, List<Posted>> all) {
-        if (!filesDir.exists() && !filesDir.mkdirs() && !filesDir.isDirectory()) return;
         File dest = new File(filesDir, FILE_NAME);
-        File tmp = new File(filesDir, FILE_NAME + ".tmp");
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(toJson(all).getBytes(StandardCharsets.UTF_8));
-            out.getFD().sync();
-        } catch (IOException e) {
-            tmp.delete();
-            return;
-        }
         try {
-            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException e) {
-            try {
-                Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            } catch (IOException e2) {
-                tmp.delete();
-            }
+            FileIoCompat.writeAtomic(dest, toJson(all).getBytes(StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
         }
     }
 
@@ -277,36 +235,5 @@ public final class CloneNotificationIndex {
         }
         sb.append('"');
         return sb.toString();
-    }
-
-    private static String readString(String s, int quoteAt) {
-        StringBuilder sb = new StringBuilder();
-        int i = quoteAt + 1;
-        while (i < s.length()) {
-            char c = s.charAt(i++);
-            if (c == '"') return sb.toString();
-            if (c == '\\' && i < s.length()) {
-                char n = s.charAt(i++);
-                if (n == 'u' && i + 4 <= s.length()) {
-                    sb.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
-                    i += 4;
-                } else if (n == 'n') sb.append('\n');
-                else sb.append(n);
-            } else sb.append(c);
-        }
-        throw new IllegalArgumentException("string");
-    }
-
-    private static int endOfString(String s, int quoteAt) {
-        int i = quoteAt + 1;
-        while (i < s.length()) {
-            char c = s.charAt(i++);
-            if (c == '\\') {
-                i++;
-                continue;
-            }
-            if (c == '"') return i;
-        }
-        return i;
     }
 }

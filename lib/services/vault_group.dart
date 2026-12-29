@@ -8,6 +8,7 @@ class VaultEntry {
     required this.username,
     required this.password,
     this.note = '',
+    this.totp = '',
   });
 
   final String id;
@@ -17,6 +18,7 @@ class VaultEntry {
   final String username;
   final String password;
   final String note;
+  final String totp;
 
   /// 有分身 uid 时按分身分组，否则按包名。
   String get groupKey => cloneUid.isNotEmpty ? cloneUid : packageName;
@@ -35,6 +37,7 @@ class VaultEntry {
       username: raw['user'] is String ? raw['user'] as String : '',
       password: raw['pass'] is String ? raw['pass'] as String : '',
       note: raw['note'] is String ? raw['note'] as String : '',
+      totp: raw['totp'] is String ? raw['totp'] as String : '',
     );
   }
 }

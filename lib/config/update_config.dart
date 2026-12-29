@@ -1,15 +1,69 @@
 /// 应用内更新配置。
 ///
-/// 清单多源拉取（国内 GitHub raw 常被缓存或拦截）：
+/// 主通道：流年 App 更新服务 `GET https://app.liunianai.cn/api/v1/app/bootstrap`
+/// 一次拉取远程配置、公告通知、维护状态与版本更新元数据（SHA-256 校验后再安装）。
+///
+/// 历史清单多源拉取（主接口不可达时的只读回退）：
 /// 1. GitHub raw（带 `?t=` 防缓存）
 /// 2. jsDelivr CDN 镜像
 /// 3. ghproxy 代理
-/// 4. 网盘永久直链 `/f/...`（发版脚本每次上传后回写本文件的 [kUpdateManifestDiskUrl]）
+/// 4. 网盘永久直链 `/f/...`
 /// 5. 分享短链 WebView 过盾（最后兜底）
-///
-/// APK：网盘永久直链入口 `https://link.liunianai.cn/f/{objectKey}`
-/// （服务端 302 现签短 TTL CDN；上传脚本写入清单，App 不含任何网盘密钥）
 library;
+
+/// 应用主包名（仅作测试或兜底回退，运行时优先读 PackageInfo）。
+const String kAppPackageName = 'com.parallelspace.parallel_space';
+
+/// 流年 App 更新服务公开基础地址。
+const String kUpdateServiceBaseUrl = 'https://app.liunianai.cn';
+
+/// 客户端启动引导与版本检查端点（公开客户端接口，禁止携带管理令牌）。
+const String kUpdateBootstrapUrl = '$kUpdateServiceBaseUrl/api/v1/app/bootstrap';
+
+/// 公告列表接口（公开客户端接口）。
+const String kAppAnnouncementsUrl = '$kUpdateServiceBaseUrl/api/v1/app/announcements';
+
+/// 运维活跃心跳接口（公开客户端接口）。
+const String kAppTelemetryHeartbeatUrl = '$kUpdateServiceBaseUrl/api/v1/app/telemetry/heartbeat';
+
+/// Link 统计云端代理上报接口（公开客户端接口，服务端自动代填 Site / Key）。
+const String kAppAnalyticsEventsUrl = '$kUpdateServiceBaseUrl/api/v1/app/analytics/events';
+
+/// 问题反馈与脱敏诊断日志提交接口（公开客户端接口）。
+const String kAppDiagnosticUrl = '$kUpdateServiceBaseUrl/api/v1/app/diagnostic';
+
+/// Link 盾配置、会话与票据核验端点（公开客户端接口）。
+const String kAppGateConfigUrl = '$kUpdateServiceBaseUrl/api/v1/app/gate/config';
+const String kAppGateSessionUrl = '$kUpdateServiceBaseUrl/api/v1/app/gate/session';
+const String kAppGateVerifyUrl = '$kUpdateServiceBaseUrl/api/v1/app/gate/verify';
+
+/// 官方服务端事件白名单（与 app.liunianai.cn 代理校验保持一致）。
+const Set<String> kAllowedAnalyticsEvents = {
+  'session_start',
+  'login_success',
+  'logout',
+  'cloud_sync',
+  'jwxt_capture_complete',
+  'app_update_check',
+  'app_open',
+  'app_update_download',
+  'app_update_install',
+  'feature_use',
+  'error_reported',
+};
+
+/// 默认发布通道。
+const String kUpdateChannel = 'stable';
+
+/// 应用官方下载页（浏览器下载兜底）。
+const String kUpdateDownloadPageUrl = '$kUpdateServiceBaseUrl/apps/parallel-space';
+
+/// 引导接口超时。
+const Duration kUpdateBootstrapTimeout = Duration(seconds: 15);
+
+/// 构造带通道参数的 bootstrap 请求 URI。
+Uri buildBootstrapUri({String channel = kUpdateChannel}) =>
+    Uri.parse(kUpdateBootstrapUrl).replace(queryParameters: {'channel': channel});
 
 /// 更新清单（GitHub raw，跟随 main；上传脚本每次发版覆盖同名文件）。
 const String kUpdateManifestUrl =
@@ -45,8 +99,17 @@ String cacheBustUrl(String url, {int? epochMs}) {
   return url.contains('?') ? '$url&t=$t' : '$url?t=$t';
 }
 
-/// 自动检查最小间隔。
-const Duration kUpdateAutoCheckInterval = Duration(hours: 12);
+/// 自动检查后台触发最小间隔（切回前台等场景防高频请求）。
+const Duration kUpdateAutoCheckInterval = Duration(minutes: 15);
+
+/// 冷启动自动检查最小防抖间隔（避免短时间内反复重启连续弹窗/刷接口）。
+const Duration kUpdateColdStartMinInterval = Duration(seconds: 60);
+
+/// 用户手动点击「稍后」后，针对同一版本号的自动弹窗静默时长（出现更新版本会立即打破）。
+const Duration kUpdateSnoozeDuration = Duration(hours: 6);
+
+/// Cloudflare 多通道并发下载默认线程数（1–6）。
+const int kUpdateDefaultCfThreads = 4;
 
 /// 下载超时（整包）。
 const Duration kUpdateDownloadTimeout = Duration(minutes: 15);

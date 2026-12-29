@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -10,6 +11,7 @@ import '../widgets/app_icon.dart';
 import '../widgets/blob_background.dart';
 import '../widgets/glass.dart';
 import '../widgets/pressable.dart';
+import 'shizuku_clone_screen.dart';
 
 /// 添加分身：列出个人空间中真实安装的可启动应用（版本、分类来自系统），复制到 Alter Ego 的工作资料。
 class AddCloneScreen extends StatefulWidget {
@@ -58,6 +60,7 @@ class _AddCloneScreenState extends State<AddCloneScreen> {
     for (final a in _apps ?? const <AppInfo>[]) {
       if (CloneStore.virtualGmsPackages.contains(a.packageName)) continue;
       if (a.system && !_showSystem) continue;
+      if (CloneStore.isPresetPackage(a.packageName, label: a.name)) continue;
       if (q.isNotEmpty &&
           !a.name.toLowerCase().contains(q) &&
           !a.packageName.toLowerCase().contains(q) &&
@@ -102,6 +105,13 @@ class _AddCloneScreenState extends State<AddCloneScreen> {
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx, false);
+                _cloneEphemeral(a);
+              },
+              child: const Text('无痕临时启动'),
+            ),
             FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('再开一个')),
           ],
         ),
@@ -147,9 +157,82 @@ class _AddCloneScreenState extends State<AddCloneScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('无法创建分身'),
         content: Text('「${a.name}」$msg'),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了'))],
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              Navigator.of(context).push(
+                CupertinoPageRoute(builder: (_) => const ShizukuCloneScreen()),
+              );
+            },
+            child: const Text('改用 Shizuku 原生引擎'),
+          ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了')),
+        ],
       ),
     );
+  }
+
+  Future<void> _cloneEphemeral(AppInfo a) async {
+    if (_cloning.contains(a.packageName)) return;
+    setState(() => _cloning.add(a.packageName));
+    final store = context.read<CloneStore>();
+    try {
+      final vs = await NativeBridge.virtualStatus();
+      if (!mounted) return;
+      if (vs['available'] != true) {
+        showGlassSnack(context, '无痕临时沙盒需要虚拟引擎，当前引擎未就绪');
+        return;
+      }
+      final res = await cloneAppIntoWorkEx(a.packageName, userId: -1);
+      if (!mounted) return;
+      if (!res.ok) {
+        showGlassSnack(context, cloneErrorText(res.code));
+        return;
+      }
+      final uid = res.userId;
+      store.addFromApp(AppInfo(
+        packageName: a.packageName,
+        name: a.name,
+        version: a.version,
+        category: a.category,
+        system: a.system,
+        inWork: true,
+        userId: uid,
+      ));
+      final created = store.byInstance(a.packageName, uid);
+      if (created == null) {
+        showGlassSnack(context, '未找到新创建的临时分身');
+        return;
+      }
+      final label = uid == 0 ? '${a.name} · 临时' : '${a.name} · 临时${uid + 1}';
+      store.update(created, (c) {
+        c.ephemeral = true;
+        c.autoBurnOnReturn = true;
+        c.pendingBurn = false;
+        c.armedForBurn = false;
+        c.deviceIdIsolated = true;
+        c.customLabel = label;
+      });
+      await NativeBridge.syncCloneNames(store.nameItems());
+      await NativeBridge.setCloneIdentityEnabled(created.packageName, enabled: true, userId: uid);
+      await NativeBridge.setClonePrivacy(
+        pkg: created.packageName,
+        userId: uid,
+        clipboardShield: true,
+        networkBlocked: false,
+      );
+      await NativeBridge.setCloneEnv(
+        pkg: created.packageName,
+        userId: uid,
+        secureScreen: true,
+      );
+      if (!mounted) return;
+      showGlassSnack(context, '已开启无痕临时沙盒「${created.customName}」，退出后将自动焚毁');
+      await openClone(Navigator.of(context), created);
+    } finally {
+      if (mounted) setState(() => _cloning.remove(a.packageName));
+    }
   }
 
   void _showSheet(AppInfo app) {
@@ -158,12 +241,18 @@ class _AddCloneScreenState extends State<AddCloneScreen> {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      backgroundColor: Colors.transparent,
       builder: (ctx) => _AppSheet(
         app: app,
         existingCount: count,
+        canEphemeral: store.engineAvailable,
         onClone: () {
           Navigator.pop(ctx);
           _clone(app, another: count >= 1);
+        },
+        onEphemeral: () {
+          Navigator.pop(ctx);
+          _cloneEphemeral(app);
         },
       ),
     );
@@ -207,11 +296,34 @@ class _AddCloneScreenState extends State<AddCloneScreen> {
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(28, 8, 28, 8),
-                child: Text(
-                    context.watch<CloneStore>().engineAvailable
-                        ? '选择个人空间中已安装的应用。已有分身的应用仍可选，点按即可再开一个（数据独立）'
-                        : '选择个人空间中已安装的应用，复制到工作资料后即可登录另一个账号',
-                    style: tt.bodySmall?.copyWith(color: s.onSurfaceVariant)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      context.watch<CloneStore>().engineAvailable
+                          ? '选择个人空间中已安装的应用。已有分身的应用仍可选，点按即可再开一个（数据独立）'
+                          : '选择个人空间中已安装的应用，复制到工作资料后即可登录另一个账号',
+                      style: tt.bodySmall?.copyWith(color: s.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 6),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => Navigator.of(context).push(
+                        CupertinoPageRoute(builder: (_) => const ShizukuCloneScreen()),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Text(
+                          '顽固应用闪退？试试 Shizuku 原生极稳引擎 →',
+                          style: tt.labelMedium?.copyWith(
+                            color: s.primary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
             if (_apps == null)
@@ -331,10 +443,18 @@ class _SearchHeader extends SliverPersistentHeaderDelegate {
 }
 
 class _AppSheet extends StatelessWidget {
-  const _AppSheet({required this.app, required this.onClone, this.existingCount = 0});
+  const _AppSheet({
+    required this.app,
+    required this.onClone,
+    this.onEphemeral,
+    this.existingCount = 0,
+    this.canEphemeral = false,
+  });
   final AppInfo app;
   final VoidCallback onClone;
+  final VoidCallback? onEphemeral;
   final int existingCount;
+  final bool canEphemeral;
 
   @override
   Widget build(BuildContext context) {
@@ -388,6 +508,21 @@ class _AppSheet extends StatelessWidget {
             ),
           ),
         ),
+        if (canEphemeral && onEphemeral != null) ...[
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+              ),
+              onPressed: onEphemeral,
+              icon: const Icon(Icons.local_fire_department_rounded, size: 18),
+              label: const Text('无痕临时启动（阅后即焚）'),
+            ),
+          ),
+        ],
       ]),
     );
   }

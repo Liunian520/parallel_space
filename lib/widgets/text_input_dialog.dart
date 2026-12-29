@@ -39,12 +39,14 @@ class _TextInputDialogState extends State<_TextInputDialog> {
   @override
   Widget build(BuildContext context) => AlertDialog(
         title: Text(widget.title),
-        content: TextField(
-          controller: _ctrl,
-          autofocus: true,
-          maxLength: widget.maxLength,
-          decoration: InputDecoration(hintText: widget.hint, helperText: widget.helper),
-          onSubmitted: (v) => Navigator.pop(context, v.trim()),
+        content: SingleChildScrollView(
+          child: TextField(
+            controller: _ctrl,
+            autofocus: true,
+            maxLength: widget.maxLength,
+            decoration: InputDecoration(hintText: widget.hint, helperText: widget.helper),
+            onSubmitted: (v) => Navigator.pop(context, v.trim()),
+          ),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),

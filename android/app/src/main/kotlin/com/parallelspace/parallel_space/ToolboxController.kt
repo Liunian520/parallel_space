@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -13,12 +14,14 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.Executors
 
 /** 以后加工具：实现这个接口并在 [ToolboxCatalog.register] 注册。悬浮窗按列表渲染。 */
 interface ToolboxTool {
@@ -50,6 +53,7 @@ class PasswordVaultTool : ToolboxTool {
 object ToolboxController {
     private const val PREFS = "toolbox"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_ONLY_IN_CLONE = "only_in_clone"
     private const val KEY_A11Y_WAS_ON = "a11y_was_on"
     private const val KEY_A11Y_WARNED = "a11y_warned"
     private const val KEY_LAST_PKG = "last_pkg"
@@ -60,6 +64,9 @@ object ToolboxController {
 
     private val handler = Handler(Looper.getMainLooper())
     var onVaultAuthedListener: (() -> Unit)? = null
+    @Volatile var onOnlyInCloneChangedListener: ((Boolean) -> Unit)? = null
+    @Volatile private var hostUiForeground = false
+    @Volatile private var vaultAuthActive = false
 
     fun install(app: Application) {
         try {
@@ -75,13 +82,66 @@ object ToolboxController {
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_ENABLED, false)
 
+    fun onlyInClone(ctx: Context): Boolean =
+        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ONLY_IN_CLONE, true)
+
+    fun setOnlyInClone(ctx: Context, onlyInClone: Boolean, syncFlutter: Boolean = false) {
+        val app = ctx.applicationContext
+        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!syncFlutter && prefs.contains(KEY_ONLY_IN_CLONE) && prefs.getBoolean(KEY_ONLY_IN_CLONE, true) == onlyInClone) {
+            return
+        }
+        val ok = prefs
+            .edit()
+            .putBoolean(KEY_ONLY_IN_CLONE, onlyInClone)
+            .commit()
+        if (syncFlutter) {
+            try {
+                app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("flutter.s.toolboxOnlyInClone", onlyInClone)
+                    .apply()
+            } catch (_: Throwable) {
+            }
+            onOnlyInCloneChangedListener?.invoke(onlyInClone)
+        }
+        ToolboxCrashLog.append(app, "INFO", "setOnlyInClone onlyInClone=$onlyInClone sync=$syncFlutter commit=$ok")
+        ToolboxOverlayService.notifyStateChanged("only_in_clone=$onlyInClone")
+    }
+
+    fun isHostUiForeground(): Boolean = hostUiForeground
+
+    fun setHostUiForeground(ctx: Context, fg: Boolean) {
+        val changed = hostUiForeground != fg
+        hostUiForeground = fg
+        if (changed) {
+            ToolboxCrashLog.append(ctx.applicationContext, "INFO", "hostUiForeground=$fg")
+            ToolboxOverlayService.notifyStateChanged("host_fg=$fg")
+        }
+    }
+
+    fun isVaultAuthActive(): Boolean = vaultAuthActive
+
+    fun setVaultAuthActive(active: Boolean) {
+        val changed = vaultAuthActive != active
+        vaultAuthActive = active
+        if (changed) {
+            ToolboxOverlayService.notifyStateChanged("vault_auth=$active")
+        }
+    }
+
     /**
      * 开关写入用 [SharedPreferences.Editor.commit] 同步落盘，避免 tick 读到旧值。
      * 关闭时发 [ToolboxOverlayService.ACTION_USER_STOP]，不要只靠 tick 轮询。
      */
     fun setEnabled(ctx: Context, on: Boolean) {
         val app = ctx.applicationContext
-        val ok = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (on && prefs.contains(KEY_ENABLED) && prefs.getBoolean(KEY_ENABLED, false)) {
+            return
+        }
+        val ok = prefs
             .edit()
             .putBoolean(KEY_ENABLED, on)
             .commit()
@@ -122,12 +182,41 @@ object ToolboxController {
             notifyOverlay(app)
             return
         }
+        startOverlayForClone(app, pkg, userId, "launch")
+    }
+
+    fun onCloneForegroundChanged(ctx: Context?, fg: CloneViewBridge.ForegroundClone?) {
+        if (fg != null) {
+            val app = ctx?.applicationContext
+            if (app != null) {
+                val uid = CloneId.of(fg.pkg, fg.userId)
+                if (fg.pkg.isNotBlank()) {
+                    app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putString(KEY_LAST_PKG, fg.pkg)
+                        .putString(KEY_LAST_UID, uid)
+                        .apply()
+                }
+                if (ToolboxOverlayService.isRunning()) {
+                    ToolboxOverlayService.notifyCloneActive(fg.pkg, uid)
+                } else if (fg.pkg.isNotBlank() && enabled(app) && OemAdapter.canDrawOverlay(app)) {
+                    startOverlayForClone(app, fg.pkg, fg.userId, "bridge_resume")
+                }
+            } else if (ToolboxOverlayService.isRunning()) {
+                ToolboxOverlayService.notifyCloneActive(fg.pkg, CloneId.of(fg.pkg, fg.userId))
+            }
+        } else {
+            ToolboxOverlayService.notifyStateChanged("clone_bg")
+        }
+    }
+
+    private fun startOverlayForClone(app: Context, pkg: String, userId: Int, reason: String) {
+        val uid = CloneId.of(pkg, userId)
         val i = Intent(app, ToolboxOverlayService::class.java).putExtra("pkg", pkg).putExtra("uid", uid)
         try {
             ContextCompat.startForegroundService(app, i)
-            ToolboxCrashLog.append(app, "INFO", "start overlay for pkg=$pkg")
+            ToolboxCrashLog.append(app, "INFO", "start overlay for pkg=$pkg reason=$reason")
         } catch (t: Throwable) {
-            ToolboxCrashLog.append(app, "ERROR", "start overlay failed pkg=$pkg", t)
+            ToolboxCrashLog.append(app, "ERROR", "start overlay failed pkg=$pkg reason=$reason", t)
         }
     }
 
@@ -156,14 +245,27 @@ object ToolboxController {
         notifyA11y(ctx)
     }
 
+    private val actionExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "toolbox-ctl").apply { isDaemon = true }
+    }
+
     /** 复制到剪贴板，不自动清除。必须在主线程调用 ClipboardManager（HyperOS 上后台线程常无反应）。 */
-    fun copyText(ctx: Context, text: String): Boolean {
+    fun copyText(ctx: Context, text: String, sensitive: Boolean = false): Boolean {
         if (text.isEmpty()) return false
         val app = ctx.applicationContext
         fun doCopy(): Boolean {
             fun write(target: Context, tag: String): Boolean = try {
                 val cm = target.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Alter Ego", text))
+                val clip = ClipData.newPlainText("Alter Ego", text)
+                if (sensitive && Build.VERSION.SDK_INT >= 33) {
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                }
+                cm.setPrimaryClip(clip)
+                runCatching {
+                    ClonePrivacyFile.grantGlobalClipboardWindow(app.filesDir, 15_000L, System.currentTimeMillis())
+                }
                 ToolboxCrashLog.append(app, "INFO", "copyText ok via=$tag len=${text.length}")
                 true
             } catch (t: Throwable) {
@@ -202,11 +304,19 @@ object ToolboxController {
      * 无障碍不可用时的退路：把密码（没有则用户名）放进剪贴板，不自动清除。
      */
     fun copySecret(ctx: Context, password: String, username: String) {
-        copyText(ctx, password.ifEmpty { username })
+        copyText(ctx, password.ifEmpty { username }, sensitive = password.isNotEmpty())
     }
 
-    /** "filled" | "copied" | "copied_no_field" | "copied_user" | "copied_pass" */
+    /** "filled_direct" | "filled" | "copied" | "copied_no_field" | "copied_user" | "copied_pass" */
     fun fill(ctx: Context, username: String, password: String): String {
+        val direct = try {
+            CloneViewBridge.fillFromHost(ctx, username, password)
+        } catch (t: Throwable) {
+            ToolboxCrashLog.append(ctx, "WARN", "CloneViewBridge fillFromHost", t)
+            CloneViewBridge.HostResult.UNAVAILABLE
+        }
+        if (direct == CloneViewBridge.HostResult.FILLED) return "filled_direct"
+
         val svc = ToolboxAccessibilityService.instance
         if (svc != null) {
             val ok = try {
@@ -217,13 +327,38 @@ object ToolboxController {
             }
             if (ok) return "filled"
             // 填入失败：优先复制密码，方便长按粘贴
-            if (password.isNotEmpty() && copyText(ctx, password)) return "copied_no_field"
-            if (username.isNotEmpty() && copyText(ctx, username)) return "copied_no_field"
+            if (password.isNotEmpty() && copyText(ctx, password, sensitive = true)) return "copied_no_field"
+            if (username.isNotEmpty() && copyText(ctx, username, sensitive = false)) return "copied_no_field"
             return "copied_no_field"
         }
-        if (password.isNotEmpty() && copyText(ctx, password)) return "copied"
-        if (username.isNotEmpty() && copyText(ctx, username)) return "copied"
-        return "copied"
+        val fallbackResult = if (direct == CloneViewBridge.HostResult.NO_FIELD) "copied_no_field" else "copied"
+        if (password.isNotEmpty() && copyText(ctx, password, sensitive = true)) return fallbackResult
+        if (username.isNotEmpty() && copyText(ctx, username, sensitive = false)) return fallbackResult
+        return fallbackResult
+    }
+
+    /** "filled_totp" | "copied_totp" | "error" */
+    fun fillTotpCode(ctx: Context, code: String): String {
+        if (code.isEmpty()) return "error"
+        val direct = try {
+            CloneViewBridge.fillOtpFromHost(ctx, code)
+        } catch (t: Throwable) {
+            ToolboxCrashLog.append(ctx, "WARN", "CloneViewBridge fillOtpFromHost", t)
+            CloneViewBridge.HostResult.UNAVAILABLE
+        }
+        if (direct == CloneViewBridge.HostResult.FILLED) return "filled_totp"
+
+        val svc = ToolboxAccessibilityService.instance
+        if (svc != null) {
+            val ok = try {
+                ToolboxAccessibilityService.fillOtpOffMain(svc, code)
+            } catch (t: Throwable) {
+                ToolboxCrashLog.append(ctx, "ERROR", "fillOtpOffMain", t)
+                false
+            }
+            if (ok) return "filled_totp"
+        }
+        return if (copyText(ctx, code, sensitive = true)) "copied_totp" else "error"
     }
 
     fun handle(activity: MainActivity, call: MethodCall, result: MethodChannel.Result): Boolean {
@@ -233,6 +368,11 @@ object ToolboxController {
                 result.success("ok")
             }
             "toolboxEnabled" -> result.success(enabled(activity))
+            "setToolboxOnlyInClone" -> {
+                setOnlyInClone(activity, call.argument<Boolean>("onlyInClone") != false)
+                result.success("ok")
+            }
+            "toolboxOnlyInClone" -> result.success(onlyInClone(activity))
             "overlayGranted" -> result.success(OemAdapter.canDrawOverlay(activity))
             "toolboxCurrentPackage" -> result.success(lastPackage(activity))
             "toolboxCurrentUid" -> result.success(lastUid(activity))
@@ -242,17 +382,88 @@ object ToolboxController {
             "permissionStatus" -> result.success(PermissionStatus.report(activity))
             "compatOpen" -> result.success(OemAdapter.openCheck(activity, call.argument<String>("id") ?: ""))
             "openUrl" -> result.success(openUrl(activity, call.argument<String>("url") ?: ""))
-            "vaultUnlock" -> VaultAuth.prompt(activity) { result.success(it) }
+            "vaultUnlock" -> VaultAuth.prompt(activity) { code ->
+                if (code == "ok") VaultStore.invalidateCache()
+                result.success(code)
+            }
             "vaultLock" -> {
-                VaultStore.invalidateCache()
+                VaultStore.lock()
                 result.success("ok")
+            }
+            "vaultSecurityStatus" -> result.success(
+                mapOf(
+                    "encrypted" to VaultStore.isEncrypted(activity),
+                    "locked" to VaultStore.isLocked(activity),
+                    "deviceSecure" to VaultAuth.deviceSecure(activity),
+                )
+            )
+            "vaultSetEncrypted" -> {
+                val enable = call.argument<Boolean>("enabled") == true
+                if (enable) {
+                    val code = VaultStore.enableEncryption(activity)
+                    result.success(
+                        mapOf(
+                            "r" to code,
+                            "encrypted" to VaultStore.isEncrypted(activity),
+                            "locked" to VaultStore.isLocked(activity),
+                        )
+                    )
+                } else {
+                    if (VaultStore.isLocked(activity)) {
+                        VaultAuth.prompt(activity) { authCode ->
+                            if (authCode != "ok") {
+                                result.success(mapOf("r" to authCode, "encrypted" to true, "locked" to true))
+                            } else {
+                                val code = VaultStore.disableEncryption(activity)
+                                result.success(
+                                    mapOf(
+                                        "r" to code,
+                                        "encrypted" to VaultStore.isEncrypted(activity),
+                                        "locked" to VaultStore.isLocked(activity),
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        val code = VaultStore.disableEncryption(activity)
+                        result.success(
+                            mapOf(
+                                "r" to code,
+                                "encrypted" to VaultStore.isEncrypted(activity),
+                                "locked" to VaultStore.isLocked(activity),
+                            )
+                        )
+                    }
+                }
             }
             "vaultList" -> result.success(listPayload(activity))
             "vaultAppLabels" -> result.success(vaultAppLabels(activity, call.argument<List<*>>("pkgs")))
             "vaultUpsert" -> result.success(mutate(activity) { VaultStore.upsert(activity, call.arguments as? Map<*, *> ?: emptyMap<String, Any>()) })
             "vaultDelete" -> result.success(mutate(activity) { VaultStore.delete(activity, call.argument<String>("id") ?: "") })
-            "vaultFill" -> result.success(fillEntry(activity, call.argument<String>("id") ?: ""))
+            "vaultFill" -> {
+                val id = call.argument<String>("id") ?: ""
+                val app = activity.applicationContext
+                actionExecutor.execute {
+                    val res = fillEntry(app, id)
+                    handler.post { result.success(res) }
+                }
+            }
+            "vaultFillTotp" -> {
+                val id = call.argument<String>("id") ?: ""
+                val app = activity.applicationContext
+                actionExecutor.execute {
+                    val res = fillTotp(app, id)
+                    handler.post { result.success(res) }
+                }
+            }
             "vaultCopy" -> result.success(copyEntry(activity, call.argument<String>("id") ?: "", call.argument<String>("which") ?: "pass"))
+            "cloneBridgeStatus" -> result.success(
+                mapOf(
+                    "virtual" to VirtualEngine.available,
+                    "ready" to CloneViewBridge.isReadyForForeground(activity),
+                    "accessibility" to OemAdapter.accessibilityOn(activity),
+                )
+            )
             "compatChains" -> result.success(
                 OemAdapter.allFamilies().associate { fam ->
                     fam.name to mapOf(
@@ -331,9 +542,15 @@ object ToolboxController {
 
     private fun listPayload(ctx: Context): Map<String, Any?> {
         return try {
-            mapOf("locked" to false, "entries" to VaultStore.list(ctx).map { it.toMap() })
+            val enc = VaultStore.isEncrypted(ctx)
+            val locked = VaultStore.isLocked(ctx)
+            if (locked) {
+                mapOf("locked" to true, "encrypted" to enc, "entries" to emptyList<Any>())
+            } else {
+                mapOf("locked" to false, "encrypted" to enc, "entries" to VaultStore.list(ctx).map { it.toMap() })
+            }
         } catch (e: Throwable) {
-            mapOf("locked" to false, "error" to (e.message ?: "error"), "entries" to emptyList<Any>())
+            mapOf("locked" to false, "encrypted" to false, "error" to (e.message ?: "error"), "entries" to emptyList<Any>())
         }
     }
 
@@ -354,6 +571,17 @@ object ToolboxController {
         return fill(ctx, entry.username, entry.password)
     }
 
+    private fun fillTotp(ctx: Context, id: String): String {
+        val entry = try {
+            VaultStore.find(ctx, id)
+        } catch (_: Throwable) {
+            return "error"
+        } ?: return "not_found"
+        if (entry.totp.isEmpty()) return "empty"
+        val code = TotpEngine.generate(entry.totp, System.currentTimeMillis() / 1000L)?.code ?: return "error"
+        return fillTotpCode(ctx, code)
+    }
+
     private fun copyEntry(ctx: Context, id: String, which: String): String {
         val entry = try {
             VaultStore.find(ctx, id)
@@ -362,11 +590,20 @@ object ToolboxController {
         } ?: return "not_found"
         val text = when (which) {
             "user", "username", "account" -> entry.username
+            "totp", "otp" -> {
+                if (entry.totp.isEmpty()) return "empty"
+                TotpEngine.generate(entry.totp, System.currentTimeMillis() / 1000L)?.code.orEmpty()
+            }
             else -> entry.password
         }
         if (text.isEmpty()) return "empty"
-        return if (copyText(ctx, text)) {
-            if (which == "user" || which == "username" || which == "account") "copied_user" else "copied_pass"
+        val sensitive = which !in setOf("user", "username", "account")
+        return if (copyText(ctx, text, sensitive = sensitive)) {
+            when (which) {
+                "user", "username", "account" -> "copied_user"
+                "totp", "otp" -> "copied_totp"
+                else -> "copied_pass"
+            }
         } else {
             "error"
         }

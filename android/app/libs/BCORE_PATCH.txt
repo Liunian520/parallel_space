@@ -58,3 +58,56 @@ FALLBACK 表示这次不处理，继续原来的 BlackBox 通知服务。
   java -cp asm-9.7.1.jar:asm-tree-9.7.1.jar:asm-analysis-9.7.1.jar:. PatchBlackBoxIsolation classes.jar
   把 classes.jar 打回 bcore-release.aar（只替换这一个条目）
 可重复执行。补丁会用 ASM Analyzer 检查改过的类。
+
+---
+1.3.44 第四个补丁：Android 17 (API 37 / 澎湃 OS 4.0) IServiceConnection 兼容。
+
+Android 17 在 android.app.IServiceConnection.connected 新增第 3 个参数
+  android.app.IBinderSession
+使签名变成 connected(ComponentName, IBinder, IBinderSession, boolean)。
+Bcore 原版 top/niunaijun/blackbox/fake/delegate/ServiceConnectionDelegate 只实现了
+2 参和 3 参，系统 Binder 回调时会抛 AbstractMethodError 导致分身闪退。
+
+补丁把 ServiceConnectionDelegate 的 3 参 connected(ComponentName, IBinder, boolean)
+与新增的 4 参 connected(ComponentName, IBinder, IBinderSession, boolean) 统一转发到
+  com.parallelspace.parallel_space.ServiceConnectionCompat.connected(Object, Object, Object, Object, Object, boolean)
+后者按接收端实际实现的 4 参/3 参/2 参签名转发（且不依赖 android.* 编译期类型）。
+
+不要改 ServiceConnectionCompat.connected 的类名或方法签名。proguard-rules.pro 里保留了该方法
+并加上了 -dontwarn android.app.IBinderSession。
+
+重新打补丁（替换了上游 AAR 之后）：
+  解出 classes.jar
+  javac --release 17 -cp asm-9.x.jar:asm-tree-9.x.jar:asm-analysis-9.x.jar android/tools/PatchBlackBoxServiceConnection.java
+  java -cp asm-9.x.jar:asm-tree-9.x.jar:asm-analysis-9.x.jar:. PatchBlackBoxServiceConnection classes.jar
+  把 classes.jar 打回 bcore-release.aar（只替换这一个条目）
+可重复执行。补丁会用 ASM Analyzer 检查改过的类。
+
+---
+1.3.85 第五个补丁：Android 15–17（含 OriginOS 7 / API 37）ClientTransaction 与 ProxyActivity 兼容。
+
+Android 15–17 将 ClientTransaction.mActivityCallbacks 与 mLifecycleStateRequest 逐步合并至
+mTransactionItems（或 getTransactionItems()），并将活动令牌移入 LaunchActivityItem（继承自
+ActivityTransactionItem 的 mActivityToken / getActivityToken()）。Bcore 原版
+top/niunaijun/blackbox/fake/service/HCallbackProxy 仅读 mActivityCallbacks 与
+ClientTransaction.mActivityToken，一旦旧字段为空就会漏拦 LaunchActivityItem，导致系统直接拉起
+立即 finish() 的 ProxyActivity 闪退，或在 getTaskForActivity 返回 null 时触发 NPE。
+
+补丁内容：
+  1) HCallbackProxy.getLaunchActivityItem(Object) 改为调用
+     com.parallelspace.parallel_space.ClientTransactionCompat.findLaunchActivityItem(Object)
+  2) HCallbackProxy.handleLaunchActivity(Object) 将 ClientTransactionContext.mActivityToken() 改为
+     com.parallelspace.parallel_space.ClientTransactionCompat.resolveActivityToken(Object, Object)，
+     并将 IActivityManagerContext.getTaskForActivity 的 Integer.intValue() 改为
+     com.parallelspace.parallel_space.ClientTransactionCompat.unboxTaskId(Integer)
+  3) ProxyActivity.onCreate(Bundle) 在 super.onCreate 之后调用
+     com.parallelspace.parallel_space.ClientTransactionCompat.onProxyActivityFallback(Object)
+
+不要改 ClientTransactionCompat 上述方法名或签名。proguard-rules.pro 里已保留该方法与 DiagnosticSink。
+
+重新打补丁（替换了上游 AAR 之后）：
+  解出 classes.jar
+  javac -encoding UTF-8 --release 17 -cp asm-9.x.jar;asm-tree-9.x.jar;asm-analysis-9.x.jar android/tools/PatchBlackBoxHCallback.java
+  java -cp asm-9.x.jar;asm-tree-9.x.jar;asm-analysis-9.x.jar;. PatchBlackBoxHCallback classes.jar
+  把 classes.jar 打回 bcore-release.aar（只替换这一个条目）
+可重复执行。补丁会用 ASM Analyzer 检查改过的类。

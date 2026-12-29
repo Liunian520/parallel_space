@@ -20,6 +20,9 @@ public final class CloneInsetPolicyTest {
         negativeInsetsAreClamped();
         zeroInsetsAreNotConsumed();
         cameraOpIsNotForcedWhenHostDeniesOrUnknown();
+        popupAndTranslucentActivityRules();
+        fullscreenTranslucentAndLifecycleRules();
+        guestPaddingRespectsImmersiveAndLegacyLayouts();
         if (failed > 0) {
             System.err.println(failed + " assertion(s) failed");
             System.exit(1);
@@ -121,6 +124,77 @@ public final class CloneInsetPolicyTest {
                 "unknown host grant must not force MODE_ALLOWED");
         check(CameraOpDecision.forceModeAllowed(false, Boolean.TRUE) == null,
                 "non-camera ops are not forced");
+    }
+
+    private static void popupAndTranslucentActivityRules() {
+        check(CloneInsetPolicy.isPopupOrFloatingActivity(true, -1, -1), "windowIsFloating counts as popup");
+        check(CloneInsetPolicy.isPopupOrFloatingActivity(false, 800, -1), "explicit width counts as popup");
+        check(CloneInsetPolicy.isPopupOrFloatingActivity(false, -1, 600), "explicit height counts as popup");
+        check(!CloneInsetPolicy.isPopupOrFloatingActivity(false, -1, -1), "MATCH_PARENT normal activity is not popup");
+        check(!CloneInsetPolicy.isPopupOrFloatingActivity(false, 0, 0), "unset attrs are not popup");
+        check(CloneInsetPolicy.shouldConvertActivityToTranslucent(true, false), "floating should convert to translucent");
+        check(CloneInsetPolicy.shouldConvertActivityToTranslucent(false, true), "translucent theme should convert");
+        check(!CloneInsetPolicy.shouldConvertActivityToTranslucent(false, false), "opaque normal activity does not convert");
+    }
+
+    private static void fullscreenTranslucentAndLifecycleRules() {
+        check(CloneInsetPolicy.shouldSkipManualInsets(false, true, -1, -1),
+                "fullscreen translucent activity skips manual insets");
+        check(CloneInsetPolicy.shouldSkipManualInsets(true, false, -1, -1),
+                "floating activity skips manual insets");
+        check(!CloneInsetPolicy.shouldSkipManualInsets(false, false, -1, -1),
+                "normal opaque MATCH_PARENT activity uses normal insets check");
+        check(CloneInsetPolicy.shouldApplyTranslucentAtLifecycle(true, false, true),
+                "created phase converts translucent activity");
+        check(!CloneInsetPolicy.shouldApplyTranslucentAtLifecycle(false, false, true),
+                "resume phase must not repeatedly reconvert translucent activity");
+    }
+
+    private static void guestPaddingRespectsImmersiveAndLegacyLayouts() {
+        CloneInsetPolicy.Bars bars = new CloneInsetPolicy.Bars(
+                true, true, 120, 48, 136, 0, 12, 8, 4, 6);
+
+        CloneInsetPolicy.Padding legacy = CloneInsetPolicy.paddingForGuest(
+                bars,
+                new CloneInsetPolicy.GuestLayoutHints(33, false, false, false, false, false, false));
+        check(legacy.top == 136 && legacy.bottom == 48 && legacy.left == 12 && legacy.right == 8,
+                "legacy non-e2e guest keeps full padding, got " + legacy);
+
+        CloneInsetPolicy.Padding topImmersive = CloneInsetPolicy.paddingForGuest(
+                bars,
+                new CloneInsetPolicy.GuestLayoutHints(34, true, false, false, false, false, false));
+        check(topImmersive.top == 0 && topImmersive.bottom == 48 && topImmersive.left == 12 && topImmersive.right == 8,
+                "layoutFullscreen guest skips top padding while keeping nav bottom, got " + topImmersive);
+
+        CloneInsetPolicy.Padding fullImmersive = CloneInsetPolicy.paddingForGuest(
+                bars,
+                new CloneInsetPolicy.GuestLayoutHints(34, true, true, false, false, false, false));
+        check(fullImmersive.top == 0 && fullImmersive.bottom == 0 && fullImmersive.left == 0 && fullImmersive.right == 0,
+                "full edge-to-edge guest gets zero padding, got " + fullImmersive);
+
+        CloneInsetPolicy.Padding translucentTop = CloneInsetPolicy.paddingForGuest(
+                bars,
+                new CloneInsetPolicy.GuestLayoutHints(34, false, true, true, false, false, false));
+        check(translucentTop.top == 0 && translucentTop.bottom == 0 && translucentTop.left == 0 && translucentTop.right == 0,
+                "translucentStatus guest gets top=0, got " + translucentTop);
+
+        CloneInsetPolicy.Padding shortEdges = CloneInsetPolicy.paddingForGuest(
+                bars,
+                new CloneInsetPolicy.GuestLayoutHints(34, false, true, false, false, true, false));
+        check(shortEdges.top == 0 && shortEdges.bottom == 0 && shortEdges.left == 0 && shortEdges.right == 0,
+                "shortEdges cutout guest gets top=0, got " + shortEdges);
+
+        CloneInsetPolicy.Padding target35 = CloneInsetPolicy.paddingForGuest(
+                bars,
+                new CloneInsetPolicy.GuestLayoutHints(35, false, false, false, false, false, false));
+        check(target35.top == 0 && target35.bottom == 0 && target35.left == 0 && target35.right == 0,
+                "targetSdk>=35 guest handles edge-to-edge natively, got " + target35);
+
+        CloneInsetPolicy.Padding fitsChild = CloneInsetPolicy.paddingForGuest(
+                bars,
+                new CloneInsetPolicy.GuestLayoutHints(34, false, false, false, false, false, true));
+        check(fitsChild.top == 0 && fitsChild.bottom == 0 && fitsChild.left == 0 && fitsChild.right == 0,
+                "childFitsSystemWindows guest skips manual padding, got " + fitsChild);
     }
 
     private static void check(boolean ok, String message) {

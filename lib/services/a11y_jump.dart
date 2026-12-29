@@ -108,9 +108,9 @@ class _A11yStatusBannerState extends State<A11yStatusBanner> with WidgetsBinding
     final on = st == A11yState.on;
     final color = on ? Colors.green : Colors.orange;
     final text = switch (st) {
-      A11yState.on => '无障碍已开启 · 工具箱可一键填入',
-      A11yState.restricted => '无障碍未开启 · 需先「允许受限制的设置」',
-      _ => '无障碍未开启 · 填入时只能复制后手动粘贴',
+      A11yState.on => '虚拟分身支持免无障碍直填 · 无障碍增强兜底已开启',
+      A11yState.restricted => '虚拟分身已支持免无障碍直填 · 开启兜底需先「允许受限制的设置」',
+      _ => '虚拟分身已支持免无障碍直填 · 可选开启无障碍作为特殊页面兜底',
     };
     return Glass(
       radius: 16,

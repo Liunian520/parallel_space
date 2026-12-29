@@ -60,3 +60,161 @@
     public static void cancelPosted(android.content.Context, java.lang.String, int);
 }
 -keep class rikka.shizuku.** { *; }
+
+# 1.3.44：Android 17 (API 37 / HyperOS 4.0) IServiceConnection.connected 新增 IBinderSession 参数。
+# compileSdk 36 的 android.jar 不含 IBinderSession，必须 dontwarn 且保留 ServiceConnectionCompat。
+-dontwarn android.app.IBinderSession
+-dontwarn android.location.ILocationCallback
+-dontwarn android.os.ICancellationSignal
+-dontwarn android.content.IClipboard
+-dontwarn android.os.ServiceManager
+-dontwarn com.android.internal.telephony.ITelephony
+-dontwarn android.telephony.ICellInfoCallback
+-dontwarn android.content.pm.ParceledListSlice
+-dontwarn android.os.IServiceManager
+-dontwarn android.os.Service
+-dontwarn android.os.ServiceWithMetadata
+-keep class com.parallelspace.parallel_space.ServiceConnectionCompat {
+    public static void connected(java.lang.Object, java.lang.Object, java.lang.Object, java.lang.Object, java.lang.Object, boolean);
+}
+
+# 1.3.85：Android 15-17（含 OriginOS 7）ClientTransaction.mTransactionItems / LaunchActivityItem.mActivityToken 兼容与 ProxyActivity 兜底诊断
+-keep class com.parallelspace.parallel_space.ClientTransactionCompat {
+    public static java.lang.Object findLaunchActivityItem(java.lang.Object);
+    public static java.lang.Object resolveActivityToken(java.lang.Object, java.lang.Object);
+    public static int unboxTaskId(java.lang.Integer);
+    public static void onProxyActivityFallback(java.lang.Object);
+}
+-keep class com.parallelspace.parallel_space.ClientTransactionCompat$DiagnosticSink { *; }
+-keep class com.parallelspace.parallel_space.CloneViewBridge { *; }
+-keep class com.parallelspace.parallel_space.CloneViewBridge$* { *; }
+-keep class com.parallelspace.parallel_space.CloneBridgeProvider { *; }
+-keep class com.parallelspace.parallel_space.CloneViewEndpointPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneViewEndpointPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneViewFillPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneViewFillPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneViewActionPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneViewActionPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneLocationPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneLocationPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneLocationFile { *; }
+-keep class com.parallelspace.parallel_space.CloneLocationFile$* { *; }
+-keep class com.parallelspace.parallel_space.CloneLocationStatsFile { *; }
+-keep class com.parallelspace.parallel_space.CloneLocationStatsFile$* { *; }
+-keep class com.parallelspace.parallel_space.CloneLocationFix { *; }
+-keep class com.parallelspace.parallel_space.CloneLocationFix$* { *; }
+-keep class com.parallelspace.parallel_space.RoutePhysicsEngine { *; }
+-keep class com.parallelspace.parallel_space.RoutePhysicsEngine$* { *; }
+-keep class com.parallelspace.parallel_space.LocationRouteService { *; }
+-keep class com.parallelspace.parallel_space.LocationRouteService$* { *; }
+-keep class com.parallelspace.parallel_space.JoystickMotionPolicy { *; }
+-keep class com.parallelspace.parallel_space.JoystickMotionPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.LocationJoystickService { *; }
+-keep class com.parallelspace.parallel_space.LocationJoystickService$* { *; }
+-keep class com.parallelspace.parallel_space.ClonePrivacyFix { *; }
+-keep class com.parallelspace.parallel_space.CloneSnapshotStore { *; }
+-keep class com.parallelspace.parallel_space.CloneProcessMonitor { *; }
+-keep class com.parallelspace.parallel_space.CloneFreeformLauncher { *; }
+-keep class com.parallelspace.parallel_space.CloneLanTransfer { *; }
+-keep class com.parallelspace.parallel_space.CloneSandboxServer { *; }
+-keep class com.parallelspace.parallel_space.UpdateDownloadPolicy { *; }
+-keep class com.parallelspace.parallel_space.UpdateDownloadPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloudflareEdgeOptimizer { *; }
+-keep class com.parallelspace.parallel_space.CloudflareEdgeOptimizer$* { *; }
+-keep class com.parallelspace.parallel_space.UpdateDownloadService { *; }
+-keep class com.parallelspace.parallel_space.UpdateDownloadService$* { *; }
+-keep class com.parallelspace.parallel_space.CloneEnvPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneEnvPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneEnvFile { *; }
+-keep class com.parallelspace.parallel_space.CloneEnvFile$* { *; }
+-keep class com.parallelspace.parallel_space.CloneEnvFix { *; }
+-keep class com.parallelspace.parallel_space.CloneNotificationRulePolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneNotificationRulePolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneNotificationRuleFile { *; }
+-keep class com.parallelspace.parallel_space.CloneNotificationRuleFile$* { *; }
+-keep class com.parallelspace.parallel_space.CloneAutoMacroPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneAutoMacroPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneAutoMacroFile { *; }
+-keep class com.parallelspace.parallel_space.CloneAutoMacroStatsFile { *; }
+-keep class com.parallelspace.parallel_space.CloneAutoMacroStatsFile$* { *; }
+-keep class com.parallelspace.parallel_space.CloneAutoMacroRunner { *; }
+-keep class com.parallelspace.parallel_space.VaultSecurityPolicy { *; }
+-keep class com.parallelspace.parallel_space.VaultSecurityPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.WebDavBackupPolicy { *; }
+-keep class com.parallelspace.parallel_space.WebDavBackupClient { *; }
+-keep class com.parallelspace.parallel_space.ShizukuClonePolicy { *; }
+-keep class com.parallelspace.parallel_space.ShizukuClonePolicy$* { *; }
+-keep class com.parallelspace.parallel_space.ShizukuCloneEngine { *; }
+-keep class com.parallelspace.parallel_space.OemCompatRulePolicy { *; }
+-keep class com.parallelspace.parallel_space.OemCompatRulePolicy$* { *; }
+-keep class com.parallelspace.parallel_space.OemCompatRuleFile { *; }
+-keep class com.parallelspace.parallel_space.LinkGateActivity { *; }
+-keep class com.parallelspace.parallel_space.LinkGateActivity$* { *; }
+-keep class com.parallelspace.parallel_space.DiagnosticCollector { *; }
+-keep class com.parallelspace.parallel_space.FileIoCompat { *; }
+-keep class com.parallelspace.parallel_space.FileIoCompat$* { *; }
+-keep class com.parallelspace.parallel_space.ToolboxVisibilityPolicy { *; }
+-keep class com.parallelspace.parallel_space.ToolboxVisibilityPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneAppOpsPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneAppOpsPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.ClonePermissionFix$AppOpsServiceStub { *; }
+-keep class com.parallelspace.parallel_space.ClonePermissionFix$AppOpsServiceStub$* { *; }
+-keep class com.parallelspace.parallel_space.CloneActivityClientPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneActivityClientPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneActivityClientFix { *; }
+-keep class com.parallelspace.parallel_space.CloneActivityClientFix$* { *; }
+-keep class com.parallelspace.parallel_space.ToolboxEdgeDockPolicy { *; }
+-keep class com.parallelspace.parallel_space.ToolboxEdgeDockPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneProviderPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneProviderPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneProviderFix { *; }
+-keep class com.parallelspace.parallel_space.CloneProviderFix$* { *; }
+-keep class com.parallelspace.parallel_space.CloneSplitApkPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneSplitApkPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneSplitApkFix { *; }
+-keep class com.parallelspace.parallel_space.CloneSplitApkFix$* { *; }
+-keep class com.parallelspace.parallel_space.CloneLaunchDiagPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneLaunchDiagPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneLaunchDiag { *; }
+-keep class com.parallelspace.parallel_space.CloneLaunchDiag$* { *; }
+-keep class com.parallelspace.parallel_space.HostAutoMacroPolicy { *; }
+-keep class com.parallelspace.parallel_space.HostAutoMacroPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.HostAutoMacroRunner { *; }
+-keep class com.parallelspace.parallel_space.HostAutoMacroRunner$* { *; }
+-keep class com.parallelspace.parallel_space.ClonePrivacyFix$* { *; }
+-keep class com.parallelspace.parallel_space.CloneLoginCompatPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneLoginCompatPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneLoginCompatFix { *; }
+-keep class com.parallelspace.parallel_space.CloneLoginCompatFix$* { *; }
+-keep class com.parallelspace.parallel_space.CloneCompatModePolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneCompatModePolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneCompatModeFile { *; }
+-keep class com.parallelspace.parallel_space.CloneCompatModeFile$* { *; }
+-keep class com.parallelspace.parallel_space.CloneUniversalBinderPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneUniversalBinderPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneUniversalBinderFix { *; }
+-keep class com.parallelspace.parallel_space.CloneUniversalBinderFix$* { *; }
+-keep class com.parallelspace.parallel_space.CloneCrashGuardPolicy { *; }
+-keep class com.parallelspace.parallel_space.CloneCrashGuardPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.CloneCrashGuardFile { *; }
+-keep class com.parallelspace.parallel_space.CloneCrashGuardFile$* { *; }
+-keep class com.parallelspace.parallel_space.AppCompatRulePolicy { *; }
+-keep class com.parallelspace.parallel_space.AppCompatRulePolicy$* { *; }
+-keep class com.parallelspace.parallel_space.AppCompatRuleFile { *; }
+-keep class com.parallelspace.parallel_space.AppCompatRuleFile$* { *; }
+
+# 1.3.83/1.3.84：内置无线调试 ADB 引擎（libadb-android + spake2 JNI + BouncyCastle + Conscrypt TLS）
+-keep class io.github.muntashirakon.adb.** { *; }
+-keep class io.github.muntashirakon.crypto.spake2.** { *; }
+-keep class org.conscrypt.** { *; }
+-dontwarn org.conscrypt.**
+-dontwarn javax.naming.**
+-dontwarn dalvik.system.**
+-dontwarn org.bouncycastle.**
+-dontwarn io.github.muntashirakon.adb.**
+-keep class com.parallelspace.parallel_space.WirelessAdbPolicy { *; }
+-keep class com.parallelspace.parallel_space.WirelessAdbPolicy$* { *; }
+-keep class com.parallelspace.parallel_space.WirelessAdbEngine { *; }
+-keep class com.parallelspace.parallel_space.WirelessAdbEngine$* { *; }
+-keep class com.parallelspace.parallel_space.WirelessAdbPairingService { *; }
+-keep class com.parallelspace.parallel_space.WirelessAdbPairingService$* { *; }

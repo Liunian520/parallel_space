@@ -9,15 +9,25 @@ import androidx.fragment.app.FragmentActivity
  */
 class VaultAuthActivity : FragmentActivity() {
     private var finished = false
+    private var prompted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null || prompted) return
+        prompted = true
+        ToolboxController.setVaultAuthActive(true)
         VaultAuth.prompt(this) { code ->
             if (finished) return@prompt
             finished = true
+            ToolboxController.setVaultAuthActive(false)
             if (code == "ok") ToolboxController.onVaultAuthed()
             if (!isFinishing) finish()
             overridePendingTransition(0, 0)
         }
+    }
+
+    override fun onDestroy() {
+        ToolboxController.setVaultAuthActive(false)
+        super.onDestroy()
     }
 }

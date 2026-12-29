@@ -14,12 +14,12 @@ class SectionCard extends StatelessWidget {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (title != null)
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 20, 12, 10),
+          padding: const EdgeInsets.fromLTRB(12, 14, 12, 6),
           child: Text(title!,
               style: tt.labelLarge?.copyWith(color: Theme.of(context).colorScheme.primary, letterSpacing: 1)),
         ),
       Glass(
-        padding: const EdgeInsets.symmetric(vertical: 6),
+        padding: const EdgeInsets.symmetric(vertical: 4),
         child: Column(children: children),
       ),
     ]);

@@ -5,7 +5,12 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -35,6 +40,7 @@
     <application
         android:label="Alter Ego"
         android:name=".ParallelSpaceApp"
+        android:resizeableActivity="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round">
         <!-- Bcore 的 :black 守护进程声明了 specialUse，但 AAR 没带 PROPERTY_SPECIAL_USE_FGS_SUBTYPE。
@@ -72,14 +78,15 @@
             </intent-filter>
         </activity>
 
-        <!-- 桌面快捷方式 / 小组件跳板：在工作资料中直接启动分身（exported：旧式 MIUI 快捷方式由启动器拉起） -->
+        <!-- 桌面快捷方式 / 小组件跳板：在工作资料或虚拟引擎中直接启动分身（exported：旧式 MIUI 快捷方式由启动器拉起）。
+             使用 Translucent.NoTitleBar 而非 Theme.NoDisplay，避免异步启动分身未在 onResume 前 finish() 触发系统异常。 -->
         <activity
             android:name=".ShortcutTrampolineActivity"
             android:exported="true"
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:taskAffinity=""
-            android:theme="@android:style/Theme.NoDisplay" />
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- 跨资料静默操作：必须 exported 才能被 CrossProfileApps 在另一用户启动；绝不是 LAUNCHER -->
         <activity
@@ -150,7 +157,7 @@
 
         <service
             android:name=".ToolboxAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -165,9 +172,16 @@
             android:exported="false"
             android:excludeFromRecents="true"
             android:noHistory="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/Theme.VaultAuth" />
 
-<service
+        <activity
+            android:name=".LinkGateActivity"
+            android:exported="false"
+            android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <service
             android:name=".MockLocationService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
@@ -175,6 +189,38 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the user-requested system-wide mock location active" />
         </service>
+
+        <service
+            android:name=".LocationJoystickService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating virtual location joystick controller" />
+        </service>
+
+        <service
+            android:name=".LocationRouteService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Foreground virtual location route simulation engine" />
+        </service>
+
+        <service
+            android:name=".WirelessAdbPairingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local Android Wireless Debugging mDNS pairing code listener initiated by user." />
+        </service>
+
+        <service
+            android:name=".UpdateDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <service
             android:name=".MockTileService"
@@ -198,6 +244,11 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/clone_widget_info" />
         </receiver>
+
+        <provider
+            android:name=".CloneBridgeProvider"
+            android:authorities="${applicationId}.proxy_content_provider_bridge"
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -259,20 +310,28 @@
         <intent>
             <action android:name="miui.intent.action.APP_PERM_EDITOR"/>
         </intent>
-        <!-- 厂商权限 / 自启动管理页（resolveActivity 需要可见性） -->
+        <!-- 厂商权限 / 自启动 / 省电 / 无障碍 / Shizuku 页（Android 11+ 包可见性） -->
         <package android:name="com.miui.securitycenter"/>
         <package android:name="com.miui.powerkeeper"/>
         <package android:name="com.huawei.systemmanager"/>
         <package android:name="com.hihonor.systemmanager"/>
         <package android:name="com.oplus.safecenter"/>
         <package android:name="com.coloros.safecenter"/>
+        <package android:name="com.coloros.oppoguardelf"/>
         <package android:name="com.oplus.battery"/>
         <package android:name="com.oppo.safe"/>
+        <package android:name="com.oneplus.security"/>
         <package android:name="com.vivo.permissionmanager"/>
+        <package android:name="com.vivo.abe"/>
         <package android:name="com.iqoo.secure"/>
         <package android:name="com.samsung.android.lool"/>
         <package android:name="com.samsung.android.sm"/>
+        <package android:name="com.samsung.android.sm_cn"/>
         <package android:name="com.meizu.safe"/>
+        <package android:name="com.oplus.accessibility"/>
+        <package android:name="com.coloros.accessibility"/>
+        <package android:name="com.samsung.accessibility"/>
+        <package android:name="moe.shizuku.privileged.api"/>
         <intent>
             <action android:name="android.settings.action.MANAGE_OVERLAY_PERMISSION"/>
         </intent>

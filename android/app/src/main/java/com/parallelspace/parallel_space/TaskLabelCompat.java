@@ -4,7 +4,6 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 
 /**
  * 替换 Bcore {@code TaskDescriptionCompat.getTaskDescriptionLabel(int, CharSequence)}。
@@ -19,7 +18,7 @@ public final class TaskLabelCompat {
     private TaskLabelCompat() {}
 
     private static volatile JSONObject cache;
-    private static volatile long cacheMtime = -1L;
+    private static volatile String cacheStamp = "";
 
     public static String label(int userId, CharSequence original) {
         String base = original == null ? "" : original.toString();
@@ -85,12 +84,12 @@ public final class TaskLabelCompat {
     private static JSONObject load() {
         File f = namesFile();
         if (f == null) return cache;
-        long m = f.lastModified();
-        if (cache != null && m == cacheMtime) return cache;
+        String stamp = FileIoCompat.fileStamp(f);
+        if (cache != null && stamp.equals(cacheStamp)) return cache;
         try {
-            String s = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            String s = new String(FileIoCompat.readAllBytes(f), StandardCharsets.UTF_8);
             cache = new JSONObject(s);
-            cacheMtime = m;
+            cacheStamp = FileIoCompat.fileStamp(f);
         } catch (Throwable ignored) {
         }
         return cache;

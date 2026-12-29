@@ -1,18 +1,25 @@
 package com.parallelspace.parallel_space
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -26,14 +33,77 @@ import java.util.concurrent.atomic.AtomicInteger
  * sleep 绝不在主线程；节点 recycle 更保守，避免 stale / double-recycle 崩服务。
  */
 class ToolboxAccessibilityService : AccessibilityService() {
+    @Volatile private var lastGestureWarnAtMs = 0L
+
     override fun onServiceConnected() {
         instance = this
         ToolboxCrashLog.installHandler(this, "a11y")
-        ToolboxCrashLog.append(this, "INFO", "a11y connected")
+        ensureServiceInfoConfigured()
+        val info = try { serviceInfo } catch (_: Throwable) { null }
+        ToolboxCrashLog.append(
+            this,
+            "INFO",
+            "a11y connected gestures=${canPerformGestures()} events=0x${Integer.toHexString(info?.eventTypes ?: 0)} flags=0x${Integer.toHexString(info?.flags ?: 0)}",
+        )
         ToolboxController.noteAccessibility(this, enabled = true)
+        HostAutoMacroRunner.onServiceConnected(this)
+    }
+
+    private fun ensureServiceInfoConfigured() {
+        try {
+            val info = serviceInfo ?: return
+            val desiredEvents =
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                    AccessibilityEvent.TYPE_VIEW_SCROLLED or
+                    AccessibilityEvent.TYPE_VIEW_CLICKED
+            val desiredFlags =
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            val nextEvents = info.eventTypes or desiredEvents
+            val nextFlags = info.flags or desiredFlags
+            val nextTimeout = if (info.notificationTimeout > 80L) 80L else info.notificationTimeout
+            if (nextEvents != info.eventTypes ||
+                nextFlags != info.flags ||
+                nextTimeout != info.notificationTimeout
+            ) {
+                info.eventTypes = nextEvents
+                info.flags = nextFlags
+                info.notificationTimeout = nextTimeout
+                serviceInfo = info
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun canPerformGestures(): Boolean {
+        if (Build.VERSION.SDK_INT < 24) return false
+        return try {
+            val caps = serviceInfo?.capabilities ?: 0
+            (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun screenBounds(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                val bounds = wm?.maximumWindowMetrics?.bounds
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val dm = resources.displayMetrics
+        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        HostAutoMacroRunner.stop()
         if (instance === this) instance = null
         ToolboxController.noteAccessibility(this, enabled = false)
         ToolboxCrashLog.append(this, "INFO", "a11y unbound")
@@ -41,12 +111,126 @@ class ToolboxAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        HostAutoMacroRunner.stop()
         if (instance === this) instance = null
         super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // 故意不读取、不保存事件内容。填入时再临时取当前窗口。
+        try {
+            HostAutoMacroRunner.onAccessibilityEvent(this, event)
+        } catch (_: Throwable) {
+        }
+    }
+
+    enum class GestureOutcome {
+        COMPLETED,
+        CANCELLED,
+        TIMEOUT,
+        UNAVAILABLE,
+    }
+
+    fun dispatchTap(x: Float, y: Float): Boolean =
+        dispatchTapOutcome(x, y) == GestureOutcome.COMPLETED
+
+    fun dispatchTapOutcome(x: Float, y: Float): GestureOutcome {
+        if (Build.VERSION.SDK_INT < 24 || x < 0f || y < 0f) return GestureOutcome.UNAVAILABLE
+        val path = Path().apply { moveTo(x, y) }
+        return dispatchStrokeOutcome(path, 55L, 600L)
+    }
+
+    fun dispatchSwipeUp(): Boolean =
+        dispatchSwipeUpOutcome() == GestureOutcome.COMPLETED
+
+    fun dispatchSwipeUpOutcome(): GestureOutcome {
+        if (Build.VERSION.SDK_INT < 24) return GestureOutcome.UNAVAILABLE
+        val (w, h) = screenBounds()
+        val cx = w * 0.5f
+        val startY = h * 0.78f
+        val endY = h * 0.22f
+        if (cx <= 0f || startY <= endY) return GestureOutcome.UNAVAILABLE
+        val path = Path().apply {
+            moveTo(cx, startY)
+            lineTo(cx, endY)
+        }
+        return dispatchStrokeOutcome(path, 180L, 900L)
+    }
+
+    private fun logGestureFailure(
+        gestures: Boolean,
+        posted: Boolean,
+        cancelled: Boolean,
+        error: Throwable? = null,
+    ) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastGestureWarnAtMs < 4_000L) return
+        lastGestureWarnAtMs = now
+        ToolboxCrashLog.append(
+            this,
+            "WARN",
+            "a11y gesture failed gestures=$gestures posted=$posted cancelled=$cancelled",
+            error,
+        )
+    }
+
+    private fun dispatchStrokeOutcome(
+        path: Path,
+        durationMs: Long,
+        waitMs: Long,
+    ): GestureOutcome {
+        if (Build.VERSION.SDK_INT < 24) return GestureOutcome.UNAVAILABLE
+        val hasGestureCap = canPerformGestures()
+        if (!hasGestureCap) {
+            logGestureFailure(gestures = false, posted = false, cancelled = false)
+            return GestureOutcome.UNAVAILABLE
+        }
+        return try {
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                val posted = dispatchGesture(gesture, null, null)
+                if (!posted) {
+                    logGestureFailure(gestures = true, posted = false, cancelled = false)
+                    return GestureOutcome.UNAVAILABLE
+                }
+                return GestureOutcome.COMPLETED
+            }
+            val latch = CountDownLatch(1)
+            val outcome = AtomicInteger(GestureOutcome.TIMEOUT.ordinal)
+            val callback = object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    outcome.set(GestureOutcome.COMPLETED.ordinal)
+                    latch.countDown()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    outcome.set(GestureOutcome.CANCELLED.ordinal)
+                    latch.countDown()
+                }
+            }
+            val posted = dispatchGesture(gesture, callback, Handler(Looper.getMainLooper()))
+            if (!posted) {
+                logGestureFailure(gestures = true, posted = false, cancelled = false)
+                return GestureOutcome.UNAVAILABLE
+            }
+            val finished = latch.await(waitMs, TimeUnit.MILLISECONDS)
+            val resolved = if (!finished) {
+                GestureOutcome.TIMEOUT
+            } else {
+                GestureOutcome.values()[outcome.get()]
+            }
+            if (resolved != GestureOutcome.COMPLETED) {
+                logGestureFailure(
+                    gestures = true,
+                    posted = true,
+                    cancelled = (resolved == GestureOutcome.CANCELLED) || !finished,
+                )
+            }
+            resolved
+        } catch (t: Throwable) {
+            logGestureFailure(gestures = hasGestureCap, posted = false, cancelled = false, error = t)
+            GestureOutcome.UNAVAILABLE
+        }
     }
 
     override fun onInterrupt() {}
@@ -85,6 +269,36 @@ class ToolboxAccessibilityService : AccessibilityService() {
         ok
     } catch (t: Throwable) {
         ToolboxCrashLog.append(this, "ERROR", "fill crashed", t)
+        false
+    }
+
+    fun fillOtp(code: String): Boolean = try {
+        if (code.isEmpty()) return false
+        val roots = collectRoots()
+        if (roots.isEmpty()) {
+            ToolboxCrashLog.append(this, "WARN", "fillOtp: no roots")
+            return false
+        }
+        var ok = false
+        try {
+            for (root in roots) {
+                if (fillOtpRoot(root, code, this)) {
+                    ok = true
+                    break
+                }
+            }
+        } finally {
+            for (r in roots) {
+                try {
+                    r.recycle()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        ToolboxCrashLog.append(this, "INFO", "fillOtp result=$ok")
+        ok
+    } catch (t: Throwable) {
+        ToolboxCrashLog.append(this, "ERROR", "fillOtp crashed", t)
         false
     }
 
@@ -175,10 +389,13 @@ class ToolboxAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: ToolboxAccessibilityService? = null
 
+        fun canPerformGesturesNow(): Boolean = instance?.canPerformGestures() ?: false
+
         private val fillExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "toolbox-a11y-fill").apply { isDaemon = true }
         }
-        @Volatile private var lastFillAt = 0L
+        @Volatile private var lastCredFillAt = 0L
+        @Volatile private var lastOtpFillAt = 0L
         private const val FILL_DEBOUNCE_MS = 1000L
 
         /**
@@ -187,12 +404,12 @@ class ToolboxAccessibilityService : AccessibilityService() {
          */
         fun fillOffMain(svc: ToolboxAccessibilityService, username: String, password: String): Boolean {
             val now = SystemClock.elapsedRealtime()
-            val prev = lastFillAt
+            val prev = lastCredFillAt
             if (now - prev < FILL_DEBOUNCE_MS) {
                 ToolboxCrashLog.append(svc, "INFO", "fill debounce skip gap=${now - prev}ms")
                 return true // 当作成功，避免上层再走「复制」退路把剪贴板搞乱
             }
-            lastFillAt = now
+            lastCredFillAt = now
             if (Looper.myLooper() != Looper.getMainLooper()) {
                 return svc.fill(username, password)
             }
@@ -201,6 +418,37 @@ class ToolboxAccessibilityService : AccessibilityService() {
             fillExecutor.execute {
                 try {
                     box[0] = svc.fill(username, password)
+                } catch (_: Throwable) {
+                    box[0] = false
+                } finally {
+                    latch.countDown()
+                }
+            }
+            return try {
+                latch.await(4, java.util.concurrent.TimeUnit.SECONDS)
+                box[0]
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        fun fillOtpOffMain(svc: ToolboxAccessibilityService, code: String): Boolean {
+            if (code.isEmpty()) return false
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastOtpFillAt
+            if (now - prev < FILL_DEBOUNCE_MS) {
+                ToolboxCrashLog.append(svc, "INFO", "fillOtp debounce skip gap=${now - prev}ms")
+                return true
+            }
+            lastOtpFillAt = now
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                return svc.fillOtp(code)
+            }
+            val box = BooleanArray(1)
+            val latch = java.util.concurrent.CountDownLatch(1)
+            fillExecutor.execute {
+                try {
+                    box[0] = svc.fillOtp(code)
                 } catch (_: Throwable) {
                     box[0] = false
                 } finally {
@@ -302,6 +550,70 @@ private fun fillRoot(
     return ok
 }
 
+private fun fillOtpRoot(
+    root: AccessibilityNodeInfo,
+    code: String,
+    svc: ToolboxAccessibilityService,
+): Boolean {
+    val edits = ArrayList<AccessibilityNodeInfo>()
+    val counter = AtomicInteger(0)
+    try {
+        collectEdits(root, edits, 0, counter)
+    } catch (t: Throwable) {
+        ToolboxCrashLog.append(svc, "ERROR", "fillOtp collectEdits", t)
+    }
+    if (edits.isEmpty()) return false
+    return try {
+        val infos = edits.mapIndexed { idx, node ->
+            val hint = meta(node)
+            val inputType = try { node.inputType } catch (_: Throwable) { 0 }
+            val numeric = (inputType and android.text.InputType.TYPE_MASK_CLASS).let {
+                it == android.text.InputType.TYPE_CLASS_NUMBER || it == android.text.InputType.TYPE_CLASS_PHONE
+            }
+            val maxLen = try { node.maxTextLength } catch (_: Throwable) { -1 }
+            val focused = try { node.isFocused } catch (_: Throwable) { false }
+            val editable = try { node.isEditable } catch (_: Throwable) { true }
+            val visible = try { node.isVisibleToUser } catch (_: Throwable) { true }
+            val isPwd = safeIsPassword(node)
+            val isOtp = CloneViewFillPolicy.looksLikeOtp(hint, numeric, maxLen)
+            val isUser = CloneViewFillPolicy.looksLikeUser(hint)
+            CloneViewFillPolicy.FieldInfo(idx, isPwd, isOtp, isUser, focused, editable, visible, numeric, maxLen, hint)
+        }
+        val plan = CloneViewFillPolicy.planOtpFill(infos, code)
+        if (!plan.any()) return false
+        if (plan.splitPerBox) {
+            var count = 0
+            val targets = ArrayList<Pair<AccessibilityNodeInfo, String>>(plan.indices.size)
+            for (pos in plan.indices.indices) {
+                val idx = plan.indices[pos]
+                if (idx in edits.indices && pos < code.length) {
+                    val digit = code[pos].toString()
+                    val node = edits[idx]
+                    targets += node to digit
+                    if (writeText(node, digit, svc, skipClearIfEmpty = true)) count++
+                }
+            }
+            for ((node, digit) in targets) {
+                refresh(node)
+                if (currentText(node) != digit) {
+                    if (writeText(node, digit, svc, skipClearIfEmpty = true)) count++
+                }
+            }
+            count > 0
+        } else {
+            val idx = plan.indices[0]
+            idx in edits.indices && writeText(edits[idx], code, svc)
+        }
+    } finally {
+        for (n in edits) {
+            try {
+                n.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}
+
 private fun collectEdits(
     node: AccessibilityNodeInfo?,
     out: MutableList<AccessibilityNodeInfo>,
@@ -396,7 +708,12 @@ private fun looksLikePassword(n: AccessibilityNodeInfo): Boolean {
  * 4. SET_TEXT 失败才：焦点 → 全选 → 粘贴一次
  * 禁止在主线程 sleep。
  */
-private fun writeText(node: AccessibilityNodeInfo, text: String, svc: ToolboxAccessibilityService): Boolean {
+private fun writeText(
+    node: AccessibilityNodeInfo,
+    text: String,
+    svc: ToolboxAccessibilityService,
+    skipClearIfEmpty: Boolean = false,
+): Boolean {
     if (text.isEmpty()) return false
     val hint = fieldLabel(node)
     val before = currentText(node)
@@ -418,9 +735,11 @@ private fun writeText(node: AccessibilityNodeInfo, text: String, svc: ToolboxAcc
     }
     pauseBriefly()
 
-    // 先清空，避免 SET_TEXT 在部分 ROM 上变成 append
-    clearField(node)
-    pauseBriefly()
+    // 分格验证码若本来为空，不发送多余的空串清空指令（部分分格控件收到空串会自动跳回上一格）；其余场景先清再写
+    if (!CloneLoginCompatPolicy.shouldSkipClearForSplitBox(skipClearIfEmpty, before)) {
+        clearField(node)
+        pauseBriefly()
+    }
 
     val setOk = setTextAction(node, text)
     pauseBriefly()
@@ -430,7 +749,7 @@ private fun writeText(node: AccessibilityNodeInfo, text: String, svc: ToolboxAcc
         svc, "INFO",
         "write SET_TEXT ok=$setOk afterLen=${afterSet.length} exact=${afterSet == text} hint=$hint",
     )
-    if (exactOrPasswordOk(node, text, afterSet)) {
+    if (exactOrPasswordOk(node, text, afterSet) || (safeIsPassword(node) && setOk)) {
         ToolboxCrashLog.append(svc, "INFO", "write done method=SET_TEXT hint=$hint afterLen=${afterSet.length}")
         return true
     }
@@ -488,8 +807,10 @@ private fun pasteOnce(node: AccessibilityNodeInfo, text: String, svc: ToolboxAcc
     // 再清一次 + 全选，确保粘贴是替换而不是追加
     clearField(node)
     pauseBriefly()
-    val cm = svc.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("Alter Ego", text))
+    refresh(node)
+    if (!ToolboxController.copyText(svc, text, sensitive = true)) {
+        return false
+    }
     node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
     pauseBriefly()
     val len = currentText(node).length

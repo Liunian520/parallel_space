@@ -56,7 +56,7 @@ class _EmptyStateState extends State<EmptyState> with SingleTickerProviderStateM
     final s = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           SizedBox(

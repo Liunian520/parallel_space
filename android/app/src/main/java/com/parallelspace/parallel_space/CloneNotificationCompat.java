@@ -11,10 +11,14 @@ import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
+import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
@@ -30,10 +34,32 @@ import top.niunaijun.blackbox.fake.frameworks.BNotificationManager;
 public final class CloneNotificationCompat {
     private static final String TAG = "CloneNotification";
 
+    private static final ExecutorService RULE_IO = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "ae-notif-rule");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+
     /** 补丁用来判断「这次没处理」。不要拿它当通知结果返回给系统。 */
     public static final Object FALLBACK = new Object();
 
     private CloneNotificationCompat() {}
+
+    private static Object[] replaceGuestPkg(Object[] args, String guestPkg, String host) {
+        if (args == null || guestPkg == null || host == null || host.isEmpty() || guestPkg.equals(host)) {
+            return args;
+        }
+        Object[] copy = args.clone();
+        for (int i = 0; i < copy.length; i++) {
+            if (copy[i] instanceof String && guestPkg.equals(copy[i])) {
+                copy[i] = host;
+            }
+        }
+        return copy;
+    }
 
     public static Object before(Object stub, Method method, Object[] args) {
         if (method == null) return FALLBACK;
@@ -50,13 +76,33 @@ public final class CloneNotificationCompat {
         if ("setNotificationsEnabledForPackage".equals(name)) return 0;
         try {
             if (name.contains("ActiveNotification")) {
-                return filterActive(baseOf(stub), method, args, guest);
+                return filterActive(baseOf(stub), method, replaceGuestPkg(args, guest.pkg, hostPkg()), guest);
             }
             if ("enqueueNotification".equals(name)) {
-                return enqueue(baseOf(stub), method, args, -1, -1);
+                return enqueue(baseOf(stub), method, replaceGuestPkg(args, guest.pkg, hostPkg()), -1, -1);
             }
             if ("cancelNotification".equals(name)) {
-                return cancel(baseOf(stub), method, args, -1, -1);
+                int appId = 0;
+                boolean hasId = false;
+                if (args != null) {
+                    for (Object a : args) {
+                        if (a instanceof Integer) {
+                            appId = (Integer) a;
+                            hasId = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasId) return FALLBACK;
+                String sysTag = CloneNotificationPolicy.systemTag(guest.pkg, guest.userId, appId, null);
+                int sysId = CloneNotificationPolicy.systemId(guest.pkg, guest.userId, appId, null);
+                if (invokeCancel(baseOf(stub), sysTag, sysId)) {
+                    try {
+                        CloneNotificationIndex.forget(CloneIdentityCompat.filesDir(), guest.pkg, guest.userId, sysTag);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return 0;
             }
         } catch (Throwable ignored) {
             return FALLBACK;
@@ -83,8 +129,47 @@ public final class CloneNotificationCompat {
             if (!(args[idAt] instanceof Integer)) return FALLBACK;
             String appTag = (String) args[tagAt];
             int appId = (Integer) args[idAt];
+            Notification source = (Notification) args[noteAt];
+            final File filesDir = CloneIdentityCompat.filesDir();
+            CloneNotificationRulePolicy.Rule rule =
+                    CloneNotificationRuleFile.getRule(filesDir, guest.pkg, guest.userId);
+            final String cloneLabel = displayName(guest);
+            if (rule.recordHistory && filesDir != null) {
+                final String rawTitle = extractTitle(source);
+                final String rawText = extractBody(source);
+                if (CloneNotificationRulePolicy.shouldRecord(rawTitle, rawText)) {
+                    final long ts = System.currentTimeMillis();
+                    final CloneNotificationRulePolicy.HistoryItem hist =
+                            new CloneNotificationRulePolicy.HistoryItem(
+                                    ts, guest.pkg, guest.userId, cloneLabel, rawTitle, rawText, rule.mute, rule.redact);
+                    RULE_IO.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                CloneNotificationRuleFile.appendHistory(filesDir, hist);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
+            }
+            if (rule.mute) {
+                if (filesDir != null) {
+                    final long ts = System.currentTimeMillis();
+                    RULE_IO.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                CloneNotificationRuleFile.incrementMutedCount(filesDir, guest.pkg, guest.userId, ts);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
+                return 0;
+            }
             Object[] copy = args.clone();
-            copy[noteAt] = decorate((Notification) args[noteAt], guest);
+            copy[noteAt] = decorate(source, guest, cloneLabel, rule.redact);
             String sysTag = CloneNotificationPolicy.systemTag(guest.pkg, guest.userId, appId, appTag);
             int sysId = CloneNotificationPolicy.systemId(guest.pkg, guest.userId, appId, appTag);
             copy[tagAt] = sysTag;
@@ -95,7 +180,7 @@ public final class CloneNotificationCompat {
                 return 0;
             }
             try {
-                CloneNotificationIndex.remember(CloneIdentityCompat.filesDir(), guest.pkg, guest.userId, sysTag, sysId);
+                CloneNotificationIndex.remember(filesDir, guest.pkg, guest.userId, sysTag, sysId);
             } catch (Throwable ignored) {
             }
             return 0;
@@ -316,7 +401,7 @@ public final class CloneNotificationCompat {
             List<Object> kept = new ArrayList<Object>();
             for (Object o : list) {
                 String id = idOf(o);
-                if (id == null || !id.contains(suffix)) continue;
+                if (id == null || !id.endsWith(suffix)) continue;
                 if (o instanceof NotificationChannel) {
                     NotificationChannel ch = (NotificationChannel) o;
                     String group = ch.getGroup() == null ? null : CloneNotificationPolicy.unwrapGroup(ch.getGroup());
@@ -369,12 +454,12 @@ public final class CloneNotificationCompat {
                     if (!idSet) {
                         argv[i] = id;
                         idSet = true;
-                    } else argv[i] = 0;
+                    } else argv[i] = BlackBoxCore.getHostUserId();
                 } else if (t == Integer.class) {
                     if (!idSet) {
                         argv[i] = id;
                         idSet = true;
-                    } else argv[i] = 0;
+                    } else argv[i] = BlackBoxCore.getHostUserId();
                 } else if (t == boolean.class) {
                     argv[i] = false;
                 } else {
@@ -393,13 +478,29 @@ public final class CloneNotificationCompat {
     }
 
     private static Object filterActive(Object base, Method method, Object[] args, CloneIdentityCompat.Guest guest) {
-        if (base == null) return FALLBACK;
+        Class<?> rt = method == null ? null : method.getReturnType();
+        if (base == null || method == null) return emptyActiveFor(rt);
         try {
-            return filterActiveResult(method.invoke(base, args), guest);
+            Object filtered = filterActiveResult(method.invoke(base, args), guest);
+            return filtered == FALLBACK ? emptyActiveFor(rt) : filtered;
         } catch (Throwable t) {
             Log.w(TAG, "读取正在显示的通知失败");
-            return FALLBACK;
+            return emptyActiveFor(rt);
         }
+    }
+
+    private static Object emptyActiveFor(Class<?> rt) {
+        if (rt == null) return new StatusBarNotification[0];
+        if (rt == StatusBarNotification[].class) return new StatusBarNotification[0];
+        if ("android.content.pm.ParceledListSlice".equals(rt.getName())) {
+            try {
+                return rt.getConstructor(List.class).newInstance(new ArrayList<StatusBarNotification>());
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        if (List.class.isAssignableFrom(rt)) return new ArrayList<StatusBarNotification>();
+        return null;
     }
 
     private static Object filterActiveResult(Object raw, CloneIdentityCompat.Guest guest) {
@@ -447,7 +548,7 @@ public final class CloneNotificationCompat {
                 channel = CloneNotificationPolicy.unwrapChannel(rewritten.getChannelId());
             }
             String group = rewritten.getGroup() == null ? null : CloneNotificationPolicy.unwrapGroup(rewritten.getGroup());
-            rewritten = rewriteNotification(rewritten, channel, group, null);
+            rewritten = rewriteNotification(rewritten, channel, group, null, false);
         }
         String opPkg = Build.VERSION.SDK_INT >= 29 ? sbn.getOpPkg() : sbn.getPackageName();
         return new StatusBarNotification(
@@ -463,7 +564,37 @@ public final class CloneNotificationCompat {
                 sbn.getPostTime());
     }
 
-    private static Notification decorate(Notification source, CloneIdentityCompat.Guest guest) {
+    private static String extractTitle(Notification source) {
+        if (source == null || source.extras == null) return "";
+        CharSequence t = source.extras.getCharSequence(Notification.EXTRA_TITLE);
+        if (t == null || t.length() == 0) t = source.extras.getCharSequence(Notification.EXTRA_TITLE_BIG);
+        return t == null ? "" : t.toString();
+    }
+
+    private static String extractBody(Notification source) {
+        if (source == null) return "";
+        Bundle ex = source.extras;
+        if (ex != null) {
+            CharSequence big = ex.getCharSequence(Notification.EXTRA_BIG_TEXT);
+            if (big != null && big.length() > 0) return big.toString();
+            CharSequence txt = ex.getCharSequence(Notification.EXTRA_TEXT);
+            if (txt != null && txt.length() > 0) return txt.toString();
+            CharSequence[] lines = ex.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+            if (lines != null && lines.length > 0) {
+                StringBuilder sb = new StringBuilder();
+                for (CharSequence line : lines) {
+                    if (line == null || line.length() == 0) continue;
+                    if (sb.length() > 0) sb.append(" · ");
+                    sb.append(line);
+                }
+                if (sb.length() > 0) return sb.toString();
+            }
+        }
+        return source.tickerText == null ? "" : source.tickerText.toString();
+    }
+
+    private static Notification decorate(
+            Notification source, CloneIdentityCompat.Guest guest, String cloneLabel, boolean redact) {
         String channel = null;
         if (Build.VERSION.SDK_INT >= 26) {
             channel = CloneNotificationPolicy.channelId(source.getChannelId(), guest.pkg, guest.userId);
@@ -471,14 +602,15 @@ public final class CloneNotificationCompat {
         String group = source.getGroup() == null
                 ? null
                 : CloneNotificationPolicy.groupId(source.getGroup(), guest.pkg, guest.userId);
-        return rewriteNotification(source, channel, group, displayName(guest));
+        return rewriteNotification(source, channel, group, cloneLabel, redact);
     }
 
     /**
      * 公开 SDK 没有 {@code Notification.setChannelId/setGroup}。用 Builder 复制原通知后再改渠道、分组和展示名。
      * contentIntent、deleteIntent、fullScreenIntent 和 actions 由 recoverBuilder 保留。
      */
-    private static Notification rewriteNotification(Notification source, String channelId, String groupId, String displayName) {
+    private static Notification rewriteNotification(
+            Notification source, String channelId, String groupId, String displayName, boolean redact) {
         Context ctx = notificationContext();
         if (ctx == null) {
             throw new IllegalStateException("没有 Context，不能改写通知");
@@ -490,15 +622,45 @@ public final class CloneNotificationCompat {
         if (groupId != null) {
             builder.setGroup(groupId);
         }
+        Bundle extras = new Bundle(source.extras == null ? new Bundle() : source.extras);
+        String shown = "";
         if (displayName != null && !displayName.isEmpty()) {
-            String shown = displayName.length() > 80 ? displayName.substring(0, 80) : displayName;
-            Bundle extras = new Bundle(source.extras == null ? new Bundle() : source.extras);
+            shown = displayName.length() > 80 ? displayName.substring(0, 80) : displayName;
             extras.putString("android.substName", shown);
             CharSequence sub = extras.getCharSequence("android.subText");
             if (sub == null || sub.length() == 0) extras.putCharSequence("android.subText", shown);
             else if (!sub.toString().startsWith(shown)) extras.putCharSequence("android.subText", shown + " · " + sub);
-            builder.setExtras(extras);
         }
+        if (redact) {
+            String rTitle = CloneNotificationRulePolicy.redactedTitle(shown);
+            String rText = CloneNotificationRulePolicy.redactedText();
+            builder.setContentTitle(rTitle);
+            builder.setContentText(rText);
+            builder.setTicker(rTitle);
+            builder.setStyle(null);
+            builder.setCustomContentView(null);
+            builder.setCustomBigContentView(null);
+            builder.setCustomHeadsUpContentView(null);
+            builder.setPublicVersion(null);
+            extras.putCharSequence(Notification.EXTRA_TITLE, rTitle);
+            extras.putCharSequence(Notification.EXTRA_TEXT, rText);
+            extras.remove(Notification.EXTRA_TITLE_BIG);
+            extras.remove(Notification.EXTRA_BIG_TEXT);
+            extras.remove(Notification.EXTRA_SUMMARY_TEXT);
+            extras.remove(Notification.EXTRA_SUB_TEXT);
+            extras.remove(Notification.EXTRA_TEXT_LINES);
+            extras.remove("android.messages");
+            extras.remove("android.historicMessages");
+            extras.remove("android.template");
+            extras.remove("android.conversationTitle");
+            extras.remove("android.selfDisplayName");
+            extras.remove("android.picture");
+            extras.remove("android.pictureIcon");
+            extras.remove("android.people.list");
+            extras.remove("android.infoText");
+            extras.remove("android.largeIcon.big");
+        }
+        builder.setExtras(extras);
         return builder.build();
     }
 
@@ -614,8 +776,16 @@ public final class CloneNotificationCompat {
         if (Build.VERSION.SDK_INT >= 30) {
             String parent = src.getParentChannelId();
             String conversation = src.getConversationId();
-            if (parent != null || conversation != null) {
-                copy.setConversationId(parent, conversation);
+            if (parent != null && conversation != null) {
+                int mark = newId == null ? -1 : newId.indexOf(CloneNotificationPolicy.CHANNEL_MARK);
+                String mappedParent;
+                if (mark >= 0) {
+                    String suffix = newId.substring(mark);
+                    mappedParent = parent.endsWith(suffix) ? parent : (parent + suffix);
+                } else {
+                    mappedParent = CloneNotificationPolicy.unwrapChannel(parent);
+                }
+                copy.setConversationId(mappedParent, conversation);
             }
         }
         if (Build.VERSION.SDK_INT >= 33) {

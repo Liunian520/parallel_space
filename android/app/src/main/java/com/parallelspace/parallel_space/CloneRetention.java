@@ -20,4 +20,48 @@ public final class CloneRetention {
         if (!enumeratedOk) return false;
         return !(listedCount == 0 && diskHasClones);
     }
+
+    /** 磁盘仍有非空虚拟数据目录、但引擎登记表丢失且宿主已装该应用时，应原地补登记（不清空用户数据）。 */
+    public static boolean shouldReconcileDiskClone(
+            boolean engineReady,
+            boolean alreadyInstalled,
+            boolean hostInstalled,
+            boolean diskHasData) {
+        return engineReady && !alreadyInstalled && hostInstalled && diskHasData;
+    }
+
+    /** 引擎已列出的分身不在界面名单里、且磁盘/名称/快捷方式能证明曾是用户分身时，补回名单。 */
+    public static boolean shouldAdoptListedRecovery(
+            boolean alreadyInStore,
+            boolean inListedApps,
+            boolean hasRecoveryEvidence) {
+        return !alreadyInStore && inListedApps && hasRecoveryEvidence;
+    }
+
+    /**
+     * 启动原地补登记决策：
+     * - 只要磁盘仍有非空用户目录，即补登记；
+     * - 当引擎当前已登记数量为 0（例如系统升级或冷启动丢表）时，也允许按已保存名单 / 名称 / 快捷方式证据补登记，
+     *   避免引擎丢表后卡死在「分身不存在」，同时在引擎已有其他正常分身（engineListedCount > 0）时不复活已删除残留。
+     */
+    public static boolean shouldReconcileEvidenceClone(
+            boolean engineReady,
+            boolean alreadyInstalled,
+            boolean hostInstalled,
+            boolean diskHasData,
+            int engineListedCount,
+            boolean hasSavedOrShortcutEvidence) {
+        if (!engineReady || alreadyInstalled || !hostInstalled) {
+            return false;
+        }
+        return diskHasData || (engineListedCount == 0 && hasSavedOrShortcutEvidence);
+    }
+
+    /** 点开活跃分身时若引擎登记缺失且宿主存在，尝试一次原地补登记再启动。 */
+    public static boolean shouldAutoRecloneOnLaunch(
+            boolean engineReady,
+            boolean alreadyInstalled,
+            boolean hostInstalled) {
+        return engineReady && !alreadyInstalled && hostInstalled;
+    }
 }

@@ -142,7 +142,10 @@ Future<void> _shortcutGuide(BuildContext context, CloneApp c, String rom, {requi
 Future<bool> verifyCloneLock(BuildContext context, CloneApp c) async {
   if (c.fingerprintLock) {
     try {
-      final ok = await LocalAuthentication().authenticate(localizedReason: '验证身份以打开「${c.customName}」');
+      final priv = context.read<PrivateSpaceStore>();
+      final ok = await priv.runWithAuthGuard(
+        () => LocalAuthentication().authenticate(localizedReason: '验证身份以打开「${c.customName}」'),
+      );
       if (!ok) return false;
     } catch (_) {
       if (!context.mounted) return false;
@@ -183,39 +186,119 @@ Future<void> openClone(NavigatorState nav, CloneApp c) async {
   final store = context.read<CloneStore>();
   final vs = await NativeBridge.virtualStatus();
   if (vs['available'] == true) {
+    if (c.ephemeral) {
+      store.update(c, (x) => x.pendingBurn = true);
+      if (c.autoBurnOnReturn) store.setArmedForBurn(c, true);
+    }
     final m = await NativeBridge.launchVirtual(c.packageName, userId: c.userId);
     final r = m['r'] as String? ?? 'error';
-    if (!context.mounted) return;
     if (r == 'ok') {
+      if (c.ephemeral && c.autoBurnOnReturn && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        store.setArmedForBurn(c, true);
+      }
       store.markOpened(c);
-    } else if (r == 'not_found') {
-      showGlassSnack(context, '分身不存在，请重新添加');
-      unawaited(store.refresh());
     } else {
-      showGlassSnack(context, '启动失败：${m['detail'] ?? r}');
+      if (c.ephemeral) {
+        store.update(c, (x) => x.pendingBurn = false);
+        store.setArmedForBurn(c, false);
+      }
+      if (!context.mounted) return;
+      if (r == 'not_found') {
+        showGlassSnack(context, '分身不存在，请重新添加');
+        unawaited(store.refresh());
+      } else {
+        showGlassSnack(context, '启动失败：${m['detail'] ?? r}');
+      }
     }
     return;
   }
   // 遗留：工作资料路径
+  if (c.ephemeral) {
+    store.update(c, (x) => x.pendingBurn = true);
+    if (c.autoBurnOnReturn) store.setArmedForBurn(c, true);
+  }
   var r = await NativeBridge.launchWorkApp(c.packageName);
-  if (!context.mounted) return;
+  if (!context.mounted) {
+    if (r != 'ok' && c.ephemeral) {
+      store.update(c, (x) => x.pendingBurn = false);
+      store.setArmedForBurn(c, false);
+    }
+    return;
+  }
   if (r == 'not_found') {
     final copy = await NativeBridge.cloneIntoWork(c.packageName);
-    if (!context.mounted) return;
+    if (!context.mounted) {
+      if (c.ephemeral) {
+        store.update(c, (x) => x.pendingBurn = false);
+        store.setArmedForBurn(c, false);
+      }
+      return;
+    }
     if (copy == 'ok') {
       await _waitInWork(c.packageName);
       if (!context.mounted) return;
       r = await NativeBridge.launchWorkApp(c.packageName);
     } else {
+      if (c.ephemeral) {
+        store.update(c, (x) => x.pendingBurn = false);
+        store.setArmedForBurn(c, false);
+      }
       showGlassSnack(context, cloneErrorText(copy));
       return;
     }
   }
-  if (!context.mounted) return;
   if (r == 'ok') {
+    if (c.ephemeral && c.autoBurnOnReturn && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      store.setArmedForBurn(c, true);
+    }
     store.markOpened(c);
   } else {
-    showGlassSnack(context, launchErrorText(r, c.customName));
+    if (c.ephemeral) {
+      store.update(c, (x) => x.pendingBurn = false);
+      store.setArmedForBurn(c, false);
+    }
+    if (context.mounted) {
+      showGlassSnack(context, launchErrorText(r, c.customName));
+    }
+  }
+}
+
+/// 以自由小窗模式打开分身（仅支持虚拟引擎）。
+Future<void> openCloneFreeform(NavigatorState nav, CloneApp c, {String mode = 'freeform'}) async {
+  final context = nav.context;
+  if (c.isPrivate && !await _unlockPrivate(context)) return;
+  if (!context.mounted) return;
+  if (c.locked && !await verifyCloneLock(context, c)) return;
+  if (!context.mounted) return;
+  final store = context.read<CloneStore>();
+  final vs = await NativeBridge.virtualStatus();
+  if (vs['available'] != true) {
+    if (context.mounted) showGlassSnack(context, '自由小窗仅支持虚拟引擎分身');
+    return;
+  }
+  if (c.ephemeral) {
+    store.update(c, (x) => x.pendingBurn = true);
+    if (c.autoBurnOnReturn) store.setArmedForBurn(c, true);
+  }
+  final m = await NativeBridge.launchVirtualFreeform(c.packageName, userId: c.userId, mode: mode);
+  final r = m['r'] as String? ?? 'error';
+  if (r == 'ok') {
+    if (c.ephemeral && c.autoBurnOnReturn && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      store.setArmedForBurn(c, true);
+    }
+    store.markOpened(c);
+  } else {
+    if (c.ephemeral) {
+      store.update(c, (x) => x.pendingBurn = false);
+      store.setArmedForBurn(c, false);
+    }
+    if (!context.mounted) return;
+    if (r == 'not_found') {
+      showGlassSnack(context, '分身不存在，请重新添加');
+      unawaited(store.refresh());
+    } else {
+      showGlassSnack(context, '小窗启动失败：${m['detail'] ?? r}');
+    }
   }
 }
 

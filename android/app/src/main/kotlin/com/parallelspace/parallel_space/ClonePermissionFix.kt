@@ -70,8 +70,10 @@ object ClonePermissionFix {
 
     @Volatile private var lifecycleAdded = false
     @Volatile private var cameraStub: CameraServiceStub? = null
+    @Volatile private var appOpsStub: AppOpsServiceStub? = null
     @Volatile private var probed = false
     private var opLogged = 0
+    private var appOpsDiagLogs = 0
 
     /**
      * Camera1（android.hardware.Camera.open）在 native 里直接连 cameraserver，不经 Java 代理，
@@ -129,10 +131,12 @@ object ClonePermissionFix {
                     }
                     override fun onActivityCreated(act: android.app.Activity, b: android.os.Bundle?) {
                         checkOpPackage(act, "created ${act.javaClass.simpleName}")
+                        ensureAppOpsProxy(act)
                     }
                     override fun onActivityResumed(act: android.app.Activity) {
                         checkOpPackage(act, "resume ${act.javaClass.simpleName}")
                         // 代理可能被其它代码清掉，resume 时再确保一次
+                        ensureAppOpsProxy(act)
                         ensureCameraProxy()
                         probeOnce(act)
                     }
@@ -160,27 +164,103 @@ object ClonePermissionFix {
                     }
                     "IAppOpsManagerProxy" -> listOf(
                         "noteOp", "noteOpNoThrow", "noteOperation", "noteProxyOperation",
+                        "startOp", "startOpNoThrow", "startOperation", "startProxyOperation",
+                        "checkOp", "checkOpNoThrow", "checkOperation", "unsafeCheckOp",
                     ).forEach { wrapCameraOp(stub, it) }
                 }
             }
         } catch (t: Throwable) { Log.w(TAG, "perm hooks", t) }
+        ensureAppOpsProxy(null)
         ensureCameraProxy()
+    }
+
+    private fun logAppOpsDiag(msg: String) {
+        synchronized(this) {
+            if (appOpsDiagLogs >= 12) return
+            appOpsDiagLogs++
+        }
+        Log.w(TAG, msg)
+    }
+
+    private fun ensureAppOpsProxy(ctx: android.content.Context?) {
+        try {
+            val sm = Class.forName("android.os.ServiceManager")
+            val cur = appOpsStub
+            if (cur != null) {
+                if (!cur.isAlive()) {
+                    try {
+                        val cacheField = sm.getDeclaredField("sCache").apply { isAccessible = true }
+                        @Suppress("UNCHECKED_CAST")
+                        val cache = cacheField.get(null) as? MutableMap<String, Any?>
+                        cache?.remove(AppOpsServiceStub.NAME)
+                    } catch (_: Throwable) {}
+                    appOpsStub = null
+                } else {
+                    try {
+                        val b = sm.getMethod("getService", String::class.java).invoke(null, AppOpsServiceStub.NAME)
+                        if (b !== cur) {
+                            cur.injectHook()
+                        }
+                    } catch (_: Throwable) {}
+                    patchAppOpsManagerService(ctx, cur.proxyInvocation)
+                    return
+                }
+            }
+            val s = AppOpsServiceStub.create() ?: return
+            s.injectHook()
+            appOpsStub = s
+            patchAppOpsManagerService(ctx, s.proxyInvocation)
+        } catch (t: Throwable) {
+            logAppOpsDiag("appops hook FAIL: $t")
+        }
+    }
+
+    private fun patchAppOpsManagerService(ctx: android.content.Context?, proxy: Any?) {
+        if (proxy == null) return
+        val targets = listOfNotNull(ctx, try { BlackBoxCore.getContext() } catch (_: Throwable) { null })
+        for (c in targets) {
+            try {
+                val mgr = c.getSystemService(android.content.Context.APP_OPS_SERVICE) ?: continue
+                var curCls: Class<*>? = mgr.javaClass
+                while (curCls != null && curCls != Any::class.java) {
+                    try {
+                        val f = curCls.getDeclaredField("mService").apply { isAccessible = true }
+                        if (f.get(mgr) !== proxy) f.set(mgr, proxy)
+                        break
+                    } catch (_: NoSuchFieldException) {
+                        curCls = curCls.superclass
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun ensureCameraProxy() {
         try {
-            if (cameraStub != null) {
-                // 确认 ServiceManager 缓存仍是我们的代理
-                try {
-                    val sm = Class.forName("android.os.ServiceManager")
-                    val b = sm.getMethod("getService", String::class.java).invoke(null, CameraServiceStub.NAME)
-                    if (b !== cameraStub) {
-                        CameraDiag.log("media.camera cache lost, re-inject")
-                        cameraStub?.injectHook()
-                        resetCameraManagerCache()
-                    }
-                } catch (_: Throwable) {}
-                return
+            val sm = Class.forName("android.os.ServiceManager")
+            val cur = cameraStub
+            if (cur != null) {
+                if (!cur.isAlive()) {
+                    CameraDiag.log("media.camera binder dead, recreating")
+                    try {
+                        val cacheField = sm.getDeclaredField("sCache").apply { isAccessible = true }
+                        @Suppress("UNCHECKED_CAST")
+                        val cache = cacheField.get(null) as? MutableMap<String, Any?>
+                        cache?.remove(CameraServiceStub.NAME)
+                    } catch (_: Throwable) {}
+                    cameraStub = null
+                } else {
+                    // 确认 ServiceManager 缓存仍是我们的代理
+                    try {
+                        val b = sm.getMethod("getService", String::class.java).invoke(null, CameraServiceStub.NAME)
+                        if (b !== cur) {
+                            CameraDiag.log("media.camera cache lost, re-inject")
+                            cur.injectHook()
+                            resetCameraManagerCache()
+                        }
+                    } catch (_: Throwable) {}
+                    return
+                }
             }
             val s = CameraServiceStub.create() ?: return
             s.injectHook()
@@ -261,9 +341,47 @@ object ClonePermissionFix {
         stub.addMethodHook(name, CameraOpHook(old))
     }
 
+    private val albumStatExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ae-album-stat").apply { isDaemon = true }
+    }
+    @Volatile private var lastAlbumStatAt = 0L
+
+    private fun currentAlbumIsolationRecord(): Triple<java.io.File, String, Int>? {
+        return try {
+            if (!BlackBoxCore.get().isBlackProcess) return null
+            val pkg = top.niunaijun.blackbox.app.BActivityThread.getAppPackageName()?.trim().orEmpty()
+            val host = BlackBoxCore.getHostPkg()
+            if (pkg.isEmpty() || pkg == host) return null
+            val uid = top.niunaijun.blackbox.app.BActivityThread.getUserId().coerceAtLeast(0)
+            val dir = BlackBoxCore.getContext()?.filesDir ?: return null
+            Triple(dir, pkg, uid)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun recordAlbumBlock(dir: java.io.File, pkg: String, uid: Int) {
+        val now = System.currentTimeMillis()
+        if (now - lastAlbumStatAt < 2000L) return
+        lastAlbumStatAt = now
+        albumStatExecutor.execute {
+            runCatching { ClonePrivacyFile.incrementBlockedMedia(dir, pkg, uid, System.currentTimeMillis()) }
+        }
+    }
+
     private class PermHook(private val old: MethodHook?, private val kind: Kind) : MethodHook() {
         override fun hook(who: Any?, method: Method, args: Array<Any?>?): Any? {
             val perm = args?.firstOrNull { it is String && it.startsWith("android.permission.") } as? String
+            if (perm != null) {
+                val ctxInfo = currentAlbumIsolationRecord()
+                if (ctxInfo != null) {
+                    val rec = ClonePrivacyFile.get(ctxInfo.first, ctxInfo.second, ctxInfo.third)
+                    if (ClonePrivacyPolicy.isAlbumPermissionBlocked(rec, perm)) {
+                        recordAlbumBlock(ctxInfo.first, ctxInfo.second, ctxInfo.third)
+                        return android.content.pm.PackageManager.PERMISSION_DENIED
+                    }
+                }
+            }
             if (args != null && perm != null && perm in DANGEROUS) {
                 val fixed = args.copyOf()
                 val hostUid = BlackBoxCore.getHostUid()
@@ -293,71 +411,263 @@ object ClonePermissionFix {
     }
 
     /**
-     * AppOps 的 noteOp*：只有宿主确实已授权时才把 CAMERA 短路成 MODE_ALLOWED。
-     * 系统拒绝或读不到结果时不改返回值。
+     * AppOps 共享判定与跨版本返回对象构造：
+     * Android 11-17 的 noteOperation / noteProxyOperation / startOperation / startProxyOperation
+     * 返回 SyncNotedAppOp，绝对不能像 Bcore 原生 IAppOpsManagerProxy 那样直接返回 Integer(0)。
      */
-    private class CameraOpHook(private val old: MethodHook?) : MethodHook() {
-        override fun hook(who: Any?, method: Method, args: Array<Any?>?): Any? {
-            val opName = opPublicName(args)
-            val cameraOp = opName != null && opName.uppercase().contains("CAMERA")
-            if (cameraOp) {
-                val granted = hostCameraGranted()
-                val forced = CameraOpDecision.forceModeAllowed(true, granted)
-                if (forced != null) {
-                    logCameraOp("AppOps ${method.name} $opName → ALLOWED hostGranted=true")
-                    return forced
-                }
-                // 不交给 Bcore 的 NoteOperation / NoteProxyOperation：它们对所有 op 直接返回 0。
-                // 拒绝或未知时改写身份后走系统，由系统决定。
-                logCameraOp("AppOps ${method.name} $opName hostGranted=$granted — system")
-                if (args != null) {
-                    try { rewriteAppOpsArgs(args) } catch (_: Throwable) {}
-                }
-                return try {
-                    method.invoke(who, *(args ?: emptyArray()))
-                } catch (e: InvocationTargetException) { throw e.cause ?: e }
-            }
-            // 非相机：把分身包名 / 虚拟 uid 换成宿主，再交给原来的 hook。
-            if (args != null) {
-                try { rewriteAppOpsArgs(args) } catch (_: Throwable) {}
-            }
-            return if (old != null) old.hook(who, method, args) else try {
-                method.invoke(who, *(args ?: emptyArray()))
-            } catch (e: InvocationTargetException) { throw e.cause ?: e }
+    private fun safeModeResult(method: Method, mode: Int, opName: String?, hostPkg: String?, opCode: Int): Any? {
+        return when (CloneAppOpsPolicy.classifyReturnType(method.returnType.name)) {
+            CloneAppOpsPolicy.ReturnKind.INT_MODE -> mode
+            CloneAppOpsPolicy.ReturnKind.BOOLEAN -> (mode == android.app.AppOpsManager.MODE_ALLOWED)
+            CloneAppOpsPolicy.ReturnKind.SYNC_NOTED_OP -> buildSyncNotedAppOp(mode, opName, hostPkg, opCode)
+            CloneAppOpsPolicy.ReturnKind.OTHER -> null
         }
+    }
 
-        private fun opPublicName(args: Array<Any?>?): String? {
-            if (args.isNullOrEmpty()) return null
-            return try {
-                when (val a0 = args[0]) {
-                    is Int -> {
-                        val m = Class.forName("android.app.AppOpsManager")
-                            .getMethod("opToPublicName", Int::class.javaPrimitiveType)
-                        m.invoke(null, a0) as? String
+    private fun buildSyncNotedAppOp(mode: Int, opName: String?, hostPkg: String?, opCode: Int): Any? {
+        return try {
+            val cls = Class.forName("android.app.SyncNotedAppOp")
+            val safeOp = opName ?: android.app.AppOpsManager.OPSTR_COARSE_LOCATION
+            val safePkg = hostPkg ?: try { BlackBoxCore.getHostPkg() } catch (_: Throwable) { "android" }
+            val safeCode = if (opCode >= 0) opCode else 0
+            // 优先匹配 4 参 (int opMode, int opCode, String attributionTag, String packageName) —— API 31+；
+            // 注意 API 30 的 2 参构造是 (int opCode, String attributionTag)，会固定填 MODE_ALLOWED。
+            for (c in cls.declaredConstructors) {
+                val p = c.parameterTypes
+                if (p.size == 1 && p[0].name == "android.os.Parcel") continue
+                try {
+                    c.isAccessible = true
+                    if (p.size == 4 && p[0] == java.lang.Integer.TYPE && p[1] == java.lang.Integer.TYPE &&
+                        p[2] == String::class.java && p[3] == String::class.java
+                    ) {
+                        return c.newInstance(mode, safeCode, null, safePkg)
                     }
-                    is String -> a0
-                    else -> null
-                }
-            } catch (_: Throwable) { null }
-        }
-
-        private fun rewriteAppOpsArgs(a: Array<Any?>) {
-            val hostPkg = BlackBoxCore.getHostPkg()
-            val hostUid = BlackBoxCore.getHostUid()
-            val appPkg = try { BlackBoxCore.getAppPackageName() } catch (_: Throwable) { null }
-            val bUid = try { BlackBoxCore.getBUid() } catch (_: Throwable) { -2 }
-            for (i in a.indices) {
-                when (val v = a[i]) {
-                    is String -> if (v == appPkg || (v != hostPkg && looksLikePackage(v))) a[i] = hostPkg
-                    is Int -> if (bUid > 0 && v == bUid) a[i] = hostUid
-                    else -> if (v != null) {
-                        val n = v.javaClass.name
-                        if (n.endsWith("AttributionSource") || n.endsWith("AttributionSourceState")) {
-                            fixAttributionObject(v, hostPkg, hostUid)
+                    if (p.size == 4 && p[0] == java.lang.Integer.TYPE &&
+                        p[1] == String::class.java && p[2] == String::class.java && p[3] == String::class.java
+                    ) {
+                        return c.newInstance(mode, safeOp, null, safePkg)
+                    }
+                    if (p.size == 3 && p[0] == java.lang.Integer.TYPE &&
+                        p[1] == String::class.java && p[2] == String::class.java
+                    ) {
+                        return c.newInstance(mode, null, safePkg)
+                    }
+                    if (p.size == 2 && p[0] == java.lang.Integer.TYPE && p[1] == String::class.java) {
+                        return c.newInstance(mode, safeOp)
+                    }
+                } catch (_: Throwable) {}
+            }
+            for (c in cls.declaredConstructors) {
+                val p = c.parameterTypes
+                if (p.isEmpty() || p[0] != java.lang.Integer.TYPE) continue
+                if (p.any { it.name == "android.os.Parcel" }) continue
+                try {
+                    c.isAccessible = true
+                    val ctorArgs = Array<Any?>(p.size) { idx ->
+                        when {
+                            idx == 0 -> mode
+                            p[idx] == java.lang.Integer.TYPE -> safeCode
+                            p[idx] == String::class.java -> if (idx == p.lastIndex) safePkg else safeOp
+                            else -> null
                         }
                     }
+                    return c.newInstance(*ctorArgs)
+                } catch (_: Throwable) {}
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun opCodeArg(methodName: String, args: Array<Any?>?): Int {
+        if (args.isNullOrEmpty()) return -1
+        if (methodName == "checkPackage") return -1
+        val a0 = args[0]
+        if (a0 is Int && a0 in 0..500) return a0
+        if (a0 is android.os.IBinder) {
+            val a1 = args.getOrNull(1)
+            if (a1 is Int && a1 in 0..500) return a1
+        }
+        return -1
+    }
+
+    private fun opPublicName(methodName: String, args: Array<Any?>?): String? {
+        if (args.isNullOrEmpty() || methodName == "checkPackage") return null
+        return try {
+            val candidate = if (args[0] is android.os.IBinder) args.getOrNull(1) else args[0]
+            when (candidate) {
+                is Int -> {
+                    if (candidate !in 0..500) return null
+                    val m = Class.forName("android.app.AppOpsManager")
+                        .getMethod("opToPublicName", Int::class.javaPrimitiveType)
+                    m.invoke(null, candidate) as? String
+                }
+                is String -> candidate
+                else -> null
+            }
+        } catch (_: Throwable) { null }
+    }
+
+    private fun rewriteAppOpsArgs(a: Array<Any?>) {
+        val hostPkg = BlackBoxCore.getHostPkg()
+        val hostUid = BlackBoxCore.getHostUid()
+        val appPkg = try { BlackBoxCore.getAppPackageName() } catch (_: Throwable) { null }
+        val bUid = try { BlackBoxCore.getBUid() } catch (_: Throwable) { -2 }
+        for (i in a.indices) {
+            when (val v = a[i]) {
+                is String -> if (v == appPkg || (v != hostPkg && looksLikePackage(v))) a[i] = hostPkg
+                is Int -> if (bUid > 0 && v == bUid) a[i] = hostUid
+                else -> if (v != null) {
+                    val n = v.javaClass.name
+                    if (n.endsWith("AttributionSource") || n.endsWith("AttributionSourceState")) {
+                        fixAttributionObject(v, hostPkg, hostUid)
+                    }
                 }
             }
+        }
+    }
+
+    private fun handleAppOpsCall(
+        who: Any?,
+        method: Method,
+        args: Array<Any?>?,
+        fallbackOld: MethodHook?,
+    ): Any? {
+        val opName = opPublicName(method.name, args)
+        val opCode = opCodeArg(method.name, args)
+        val hostPkg = try { BlackBoxCore.getHostPkg() } catch (_: Throwable) { null }
+        val callKind = CloneAppOpsPolicy.classifyCall(method.name)
+
+        if (opName != null) {
+            val ctxInfo = currentAlbumIsolationRecord()
+            if (ctxInfo != null) {
+                val rec = ClonePrivacyFile.get(ctxInfo.first, ctxInfo.second, ctxInfo.third)
+                if (ClonePrivacyPolicy.isAlbumOpBlocked(rec, opName)) {
+                    val res = safeModeResult(method, android.app.AppOpsManager.MODE_IGNORED, opName, hostPkg, opCode)
+                    if (res != null || method.returnType == Void.TYPE) {
+                        recordAlbumBlock(ctxInfo.first, ctxInfo.second, ctxInfo.third)
+                        return res
+                    }
+                }
+            }
+        }
+
+        val cameraOp = opName != null && opName.uppercase().contains("CAMERA")
+        if (cameraOp && (callKind == CloneAppOpsPolicy.CallKind.CHECK_OR_NOTE ||
+                callKind == CloneAppOpsPolicy.CallKind.START)) {
+            val granted = hostCameraGranted()
+            val forced = CameraOpDecision.forceModeAllowed(true, granted)
+            if (forced != null) {
+                val res = safeModeResult(method, forced, opName, hostPkg, opCode)
+                if (res != null) {
+                    logCameraOp("AppOps ${method.name} $opName → ALLOWED hostGranted=true")
+                    return res
+                }
+            }
+            logCameraOp("AppOps ${method.name} $opName hostGranted=$granted — system")
+        }
+
+        val fixed = args?.copyOf()
+        if (fixed != null) {
+            try { rewriteAppOpsArgs(fixed) } catch (_: Throwable) {}
+        }
+
+        return try {
+            val rawRes = if (fallbackOld != null && !cameraOp &&
+                CloneAppOpsPolicy.classifyReturnType(method.returnType.name) != CloneAppOpsPolicy.ReturnKind.SYNC_NOTED_OP
+            ) {
+                fallbackOld.hook(who, method, fixed)
+            } else {
+                method.invoke(who, *(fixed ?: emptyArray()))
+            }
+            if (rawRes == null &&
+                CloneAppOpsPolicy.classifyReturnType(method.returnType.name) == CloneAppOpsPolicy.ReturnKind.SYNC_NOTED_OP
+            ) {
+                safeModeResult(method, android.app.AppOpsManager.MODE_ALLOWED, opName, hostPkg, opCode)
+            } else {
+                rawRes
+            }
+        } catch (e: InvocationTargetException) {
+            val c = e.cause ?: e
+            logAppOpsDiag("AppOps ${method.name} op=$opName FAIL ${c.javaClass.simpleName}: ${c.message}")
+            if (CloneAppOpsPolicy.shouldFallbackAllowOnError(method.name, method.returnType.name)) {
+                return safeModeResult(method, android.app.AppOpsManager.MODE_ALLOWED, opName, hostPkg, opCode)
+            }
+            if (CloneAppOpsPolicy.shouldSwallowOnError(method.name)) {
+                return null
+            }
+            throw c
+        } catch (t: Throwable) {
+            logAppOpsDiag("AppOps ${method.name} op=$opName ERR ${t.javaClass.simpleName}: ${t.message}")
+            if (CloneAppOpsPolicy.shouldFallbackAllowOnError(method.name, method.returnType.name)) {
+                return safeModeResult(method, android.app.AppOpsManager.MODE_ALLOWED, opName, hostPkg, opCode)
+            }
+            if (CloneAppOpsPolicy.shouldSwallowOnError(method.name)) {
+                return null
+            }
+            throw t
+        }
+    }
+
+    /** AppOps 服务代理：直接接管 ServiceManager("appops") 与 AppOpsManager.mService，绕过 Bcore 的无条件 int 返回。 */
+    class AppOpsServiceStub private constructor(private val raw: IBinder) : BinderInvocationStub(raw) {
+        companion object {
+            const val NAME = android.content.Context.APP_OPS_SERVICE
+
+            fun create(): AppOpsServiceStub? {
+                val sm = Class.forName("android.os.ServiceManager")
+                val b = sm.getMethod("getService", String::class.java).invoke(null, NAME) as? IBinder ?: return null
+                if (b is AppOpsServiceStub) return b
+                val realBinder = unwrapBinder(b) ?: return null
+                return AppOpsServiceStub(realBinder)
+            }
+
+            private fun unwrapBinder(binder: IBinder): IBinder? {
+                var cur: IBinder? = binder
+                var depth = 0
+                while (cur is BinderInvocationStub && depth < 4) {
+                    depth++
+                    val next = try {
+                        val f = BinderInvocationStub::class.java.getDeclaredField("mBaseBinder").apply { isAccessible = true }
+                        f.get(cur) as? IBinder
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (next == null || next === cur) break
+                    cur = next
+                }
+                return cur
+            }
+        }
+
+        override fun getWho(): Any? {
+            val stub = Class.forName("com.android.internal.app.IAppOpsService\$Stub")
+            return stub.getMethod("asInterface", IBinder::class.java).invoke(null, raw)
+        }
+
+        override fun inject(base: Any?, proxy: Any?) {
+            patchAppOpsManagerService(null, proxy)
+            replaceSystemService(NAME)
+        }
+
+        fun isAlive(): Boolean = try {
+            raw.isBinderAlive
+        } catch (_: Throwable) {
+            false
+        }
+
+        override fun isBadEnv(): Boolean = !isAlive()
+
+        override fun invoke(proxy: Any?, method: Method, args: Array<Any?>?): Any? {
+            return handleAppOpsCall(base, method, args, null)
+        }
+    }
+
+    /** 兜底 hook（若仍有调用走到 Bcore 原有 IAppOpsManagerProxy 时生效）。 */
+    private class CameraOpHook(private val old: MethodHook?) : MethodHook() {
+        override fun hook(who: Any?, method: Method, args: Array<Any?>?): Any? {
+            return handleAppOpsCall(who, method, args, old)
         }
     }
 
@@ -387,7 +697,13 @@ object ClonePermissionFix {
             replaceSystemService(NAME)
         }
 
-        override fun isBadEnv(): Boolean = false
+        fun isAlive(): Boolean = try {
+            raw.isBinderAlive
+        } catch (_: Throwable) {
+            false
+        }
+
+        override fun isBadEnv(): Boolean = !isAlive()
 
         override fun invoke(proxy: Any?, method: Method, args: Array<Any?>?): Any? {
             val name = method.name

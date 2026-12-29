@@ -9,14 +9,16 @@ import org.json.JSONObject
 import top.niunaijun.blackbox.core.env.BEnvironment
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.nio.file.Files
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -32,7 +34,11 @@ import java.util.zip.ZipOutputStream
  */
 object CloneDataBackup {
     private const val TAG = "CloneDataBackup"
+    private const val MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+    private const val MAX_UNZIP_ENTRIES = 100_000
+    private const val MAX_UNZIP_BYTES = 4L * 1024L * 1024L * 1024L
     private val main = Handler(Looper.getMainLooper())
+    private val restoreLock = Any()
     private val bufSize = 64 * 1024
 
     @Volatile
@@ -45,7 +51,13 @@ object CloneDataBackup {
         val appName: String,
     )
 
-    fun pack(ctx: Context, items: List<Item>, outFile: File, appVersion: String): Map<String, Any?> {
+    fun pack(
+        ctx: Context,
+        items: List<Item>,
+        outFile: File,
+        appVersion: String,
+        includeApk: Boolean = true,
+    ): Map<String, Any?> {
         if (!VirtualEngine.available) {
             return mapOf("r" to "engine_unavailable", "detail" to (VirtualEngine.error ?: "引擎未就绪"))
         }
@@ -87,19 +99,21 @@ object CloneDataBackup {
                     val dirs = JSONArray()
                     val skipped = JSONArray().put("code_cache").put("lib")
 
-                    val apkFiles = collectApks(ctx, it.packageName)
                     var hasApk = false
-                    for (f in apkFiles) {
-                        val name = if (f.name.equals("base.apk", true) || isBaseApk(it.packageName, f)) {
-                            "base.apk"
-                        } else {
-                            f.name
+                    if (includeApk) {
+                        val apkFiles = collectApks(ctx, it.packageName)
+                        for (f in apkFiles) {
+                            val name = if (f.name.equals("base.apk", true) || isBaseApk(it.packageName, f)) {
+                                "base.apk"
+                            } else {
+                                f.name
+                            }
+                            packFile(zip, f, prefix + "apk/" + name, ::onBytes)
+                            hasApk = true
                         }
-                        packFile(zip, f, prefix + "apk/" + name, ::onBytes)
-                        hasApk = true
-                    }
-                    if (!hasApk) {
-                        warnings += "${display(it)} 未找到安装包，已备份数据。换到新手机恢复时，需要本机已安装该应用。"
+                        if (!hasApk) {
+                            warnings += "${display(it)} 未找到安装包，已备份数据。换到新手机恢复时，需要本机已安装该应用。"
+                        }
                     }
                     meta.put("hasApk", hasApk)
 
@@ -128,6 +142,64 @@ object CloneDataBackup {
                             JSONObject()
                                 .put("enabled", identity.enabled)
                                 .put("androidId", identity.androidId ?: ""),
+                        )
+                    }
+                    val location = CloneLocationFile.get(ctx.filesDir, it.packageName, it.userId)
+                    if (location.enabled && CloneLocationPolicy.isValidCoords(location.lat, location.lng)) {
+                        meta.put(
+                            "location",
+                            JSONObject()
+                                .put("enabled", true)
+                                .put("lat", location.lat)
+                                .put("lng", location.lng)
+                                .put("bearing", location.bearing.toDouble())
+                                .put("speed", location.speed.toDouble())
+                                .put("accuracy", location.accuracy.toDouble())
+                                .put("altitude", location.altitude),
+                        )
+                    }
+                    val privacy = ClonePrivacyFile.get(ctx.filesDir, it.packageName, it.userId)
+                    if (ClonePrivacyPolicy.isActive(privacy)) {
+                        val pObj = JSONObject()
+                            .put("clipboardShield", privacy.clipboardShield)
+                            .put("networkBlocked", privacy.networkBlocked)
+                            .put("albumIsolation", privacy.albumIsolation)
+                            .put("proxyMode", privacy.proxyMode)
+                            .put("proxyHost", privacy.proxyHost)
+                            .put("proxyPort", privacy.proxyPort)
+                            .put("proxyUser", privacy.proxyUser)
+                            .put("proxyPass", privacy.proxyPass)
+                            .put("proxyBypassLan", privacy.proxyBypassLan)
+                        meta.put("privacy", pObj)
+                    }
+                    val env = CloneEnvFile.get(ctx.filesDir, it.packageName, it.userId)
+                    if (CloneEnvPolicy.isActive(env)) {
+                        meta.put(
+                            "env",
+                            JSONObject()
+                                .put("secureScreen", env.secureScreen)
+                                .put("localeTag", env.localeTag)
+                                .put("timeZoneId", env.timeZoneId),
+                        )
+                    }
+                    val compat = CloneCompatModeFile.get(ctx.filesDir, it.packageName, it.userId)
+                    if (CloneCompatModePolicy.isCustom(compat)) {
+                        meta.put(
+                            "compat",
+                            JSONObject()
+                                .put("compatMode", compat.compatMode)
+                                .put("universalBinderGuard", compat.universalBinderGuard)
+                                .put("skipWindowInsets", compat.skipWindowInsets),
+                        )
+                    }
+                    val notifRule = CloneNotificationRuleFile.getRule(ctx.filesDir, it.packageName, it.userId)
+                    if (notifRule.mute || notifRule.redact || notifRule.recordHistory) {
+                        meta.put(
+                            "notifRule",
+                            JSONObject()
+                                .put("mute", notifRule.mute)
+                                .put("redact", notifRule.redact)
+                                .put("recordHistory", notifRule.recordHistory),
                         )
                     }
                     val metaBytes = meta.toString().toByteArray(Charsets.UTF_8)
@@ -184,8 +256,11 @@ object CloneDataBackup {
         val installed = installedKeys()
         val list = ArrayList<Map<String, Any?>>()
         for (i in 0 until clones.length()) {
-            val c = clones.getJSONObject(i)
+            val c = clones.optJSONObject(i) ?: continue
             val pkg = c.optString("packageName")
+            if (!CloneDataPolicy.isSafePackageName(pkg)) {
+                return mapOf("r" to "invalid", "detail" to "备份清单包含不合法的应用包名")
+            }
             val uid = c.optInt("userId", 0)
             list += mapOf(
                 "packageName" to pkg,
@@ -213,15 +288,15 @@ object CloneDataBackup {
         file: File,
         mode: String,
         existingLabels: List<String>,
-    ): Map<String, Any?> {
+    ): Map<String, Any?> = synchronized(restoreLock) {
         if (!VirtualEngine.available) {
-            return mapOf("r" to "engine_unavailable", "detail" to (VirtualEngine.error ?: "引擎未就绪"))
+            return@synchronized mapOf("r" to "engine_unavailable", "detail" to (VirtualEngine.error ?: "引擎未就绪"))
         }
         val preview = preview(file)
-        if (preview["r"] != "ok") return preview
+        if (preview["r"] != "ok") return@synchronized preview
         @Suppress("UNCHECKED_CAST")
         val rawClones = preview["clones"] as? List<Map<String, Any?>> ?: emptyList()
-        if (rawClones.isEmpty()) return mapOf("r" to "empty", "detail" to "备份里没有分身")
+        if (rawClones.isEmpty()) return@synchronized mapOf("r" to "empty", "detail" to "备份里没有分身")
         val refs = rawClones.map {
             CloneDataPolicy.CloneRef(
                 it["packageName"] as? String ?: "",
@@ -234,7 +309,7 @@ object CloneDataBackup {
         val installedBefore = installedKeys()
         val identityMetas = readManifest(file)?.optJSONArray("clones")
         val plan = CloneDataPolicy.planRestore(refs, mode, installedBefore, existingLabels)
-        val work = File(ctx.cacheDir, "clone_data_restore")
+        val work = File(ctx.cacheDir, "clone_data_restore_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}")
         deleteRecursivelySafe(work)
         work.mkdirs()
         val results = ArrayList<Map<String, Any?>>()
@@ -265,7 +340,9 @@ object CloneDataBackup {
                 val one = try {
                     val restored = restoreOne(ctx, p, refs.getOrNull(p.index), cloneDir)
                     if (restored["r"] == "ok") {
-                        applyIdentity(ctx, p, identityMetas?.optJSONObject(p.index), installedBefore, restored)
+                        val withId = applyIdentity(ctx, p, identityMetas?.optJSONObject(p.index), installedBefore, restored)
+                        applyExtraPolicies(ctx, p, identityMetas?.optJSONObject(p.index))
+                        withId
                     } else {
                         restored
                     }
@@ -297,7 +374,7 @@ object CloneDataBackup {
         if (r == "ok" || r == "partial") {
             deleteIfInBackupCache(ctx, file)
         }
-        return mapOf("r" to r, "ok" to ok, "fail" to fail, "items" to results)
+        mapOf("r" to r, "ok" to ok, "fail" to fail, "items" to results)
     }
 
     private fun applyIdentity(
@@ -339,6 +416,124 @@ object CloneDataBackup {
         }
     }
 
+    private fun applyExtraPolicies(
+        ctx: Context,
+        p: CloneDataPolicy.PlanItem,
+        meta: JSONObject?,
+    ) {
+        val isOverwrite = p.action == CloneDataPolicy.ACTION_OVERWRITE
+        val locObj = meta?.optJSONObject("location")
+        if (locObj != null) {
+            try {
+                val enabled = locObj.optBoolean("enabled", false)
+                val lat = locObj.optDouble("lat", 0.0)
+                val lng = locObj.optDouble("lng", 0.0)
+                val bearing = locObj.optDouble("bearing", 0.0).toFloat()
+                val speed = locObj.optDouble("speed", 0.0).toFloat()
+                val accuracy = locObj.optDouble("accuracy", 8.0).toFloat()
+                val altitude = locObj.optDouble("altitude", 35.0)
+                CloneLocationFile.set(
+                    ctx.filesDir,
+                    p.packageName,
+                    p.targetUserId,
+                    CloneLocationPolicy.Record(enabled, lat, lng, bearing, speed, accuracy, altitude, System.currentTimeMillis()),
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "restore location ${p.packageName}#${p.targetUserId}", t)
+            }
+        } else if (isOverwrite) {
+            runCatching { CloneLocationFile.remove(ctx.filesDir, p.packageName, p.targetUserId) }
+        }
+        val privObj = meta?.optJSONObject("privacy")
+        if (privObj != null) {
+            try {
+                ClonePrivacyFile.set(
+                    ctx.filesDir,
+                    p.packageName,
+                    p.targetUserId,
+                    privObj.optBoolean("clipboardShield", false),
+                    privObj.optBoolean("networkBlocked", false),
+                    privObj.optBoolean("albumIsolation", false),
+                    System.currentTimeMillis(),
+                )
+                if (privObj.has("proxyMode")) {
+                    runCatching {
+                        ClonePrivacyFile.setProxy(
+                            ctx.filesDir,
+                            p.packageName,
+                            p.targetUserId,
+                            privObj.optString("proxyMode", ClonePrivacyPolicy.PROXY_NONE),
+                            privObj.optString("proxyHost", ""),
+                            privObj.optInt("proxyPort", 0),
+                            privObj.optString("proxyUser", ""),
+                            privObj.optString("proxyPass", ""),
+                            privObj.optBoolean("proxyBypassLan", true),
+                            System.currentTimeMillis(),
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "restore privacy ${p.packageName}#${p.targetUserId}", t)
+            }
+        } else if (isOverwrite) {
+            runCatching { ClonePrivacyFile.remove(ctx.filesDir, p.packageName, p.targetUserId) }
+        }
+        val envObj = meta?.optJSONObject("env")
+        if (envObj != null) {
+            try {
+                CloneEnvFile.set(
+                    ctx.filesDir,
+                    p.packageName,
+                    p.targetUserId,
+                    envObj.optBoolean("secureScreen", false),
+                    envObj.optString("localeTag", ""),
+                    envObj.optString("timeZoneId", ""),
+                    System.currentTimeMillis(),
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "restore env ${p.packageName}#${p.targetUserId}", t)
+            }
+        } else if (isOverwrite) {
+            runCatching { CloneEnvFile.remove(ctx.filesDir, p.packageName, p.targetUserId) }
+        }
+        val compatObj = meta?.optJSONObject("compat")
+        if (compatObj != null) {
+            try {
+                CloneCompatModeFile.set(
+                    ctx.filesDir,
+                    p.packageName,
+                    p.targetUserId,
+                    compatObj.optBoolean("compatMode", false),
+                    compatObj.optBoolean("universalBinderGuard", true),
+                    compatObj.optBoolean("skipWindowInsets", false),
+                    System.currentTimeMillis(),
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "restore compat ${p.packageName}#${p.targetUserId}", t)
+            }
+        } else if (isOverwrite) {
+            runCatching { CloneCompatModeFile.remove(ctx.filesDir, p.packageName, p.targetUserId) }
+        }
+        val nrObj = meta?.optJSONObject("notifRule")
+        if (nrObj != null) {
+            try {
+                CloneNotificationRuleFile.setRule(
+                    ctx.filesDir,
+                    p.packageName,
+                    p.targetUserId,
+                    nrObj.optBoolean("mute", false),
+                    nrObj.optBoolean("redact", false),
+                    nrObj.optBoolean("recordHistory", false),
+                    System.currentTimeMillis(),
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "restore notifRule ${p.packageName}#${p.targetUserId}", t)
+            }
+        } else if (isOverwrite) {
+            runCatching { CloneNotificationRuleFile.removeRule(ctx.filesDir, p.packageName, p.targetUserId) }
+        }
+    }
+
     private fun restoreOne(
         ctx: Context,
         p: CloneDataPolicy.PlanItem,
@@ -359,6 +554,18 @@ object CloneDataBackup {
             if (detail != null) put("detail", detail)
         }
 
+        if (!CloneDataPolicy.isSafePackageName(pkg)) {
+            return result("error", "应用包名不合法")
+        }
+        val expectedParent = BEnvironment.getDataDir("probe.pkg", target).parentFile?.canonicalFile
+        val dataDir = BEnvironment.getDataDir(pkg, target)
+        if (expectedParent == null || !dataDir.canonicalFile.path.startsWith(expectedParent.path + File.separator)) {
+            return result("error", "目标数据路径异常")
+        }
+        if (!cloneDir.isDirectory) {
+            return result("error", "备份分身数据目录缺失")
+        }
+
         if (p.action == CloneDataPolicy.ACTION_OVERWRITE && VirtualEngine.isCloned(pkg, target)) {
             stopQuiet(pkg, target)
             sleepQuiet(200)
@@ -366,6 +573,16 @@ object CloneDataBackup {
 
         if (p.needsApk || !VirtualEngine.isCloned(pkg, target)) {
             val apk = File(cloneDir, "apk/base.apk")
+            if (apk.isFile) {
+                val archivePkg = try {
+                    ctx.packageManager.getPackageArchiveInfo(apk.path, 0)?.packageName
+                } catch (_: Throwable) {
+                    null
+                }
+                if (archivePkg != pkg) {
+                    return result("error", "安装包签名包名与清单不一致")
+                }
+            }
             val inst = when {
                 apk.isFile -> VirtualEngine.installFromFile(apk, target)
                 hostHas(ctx, pkg) -> VirtualEngine.clone(pkg, target)
@@ -382,28 +599,60 @@ object CloneDataBackup {
         stopQuiet(pkg, target)
         sleepQuiet(200)
 
-        val dataDir = BEnvironment.getDataDir(pkg, target)
-        prepareDestTree(dataDir, "data")
-        val srcData = File(cloneDir, "data")
-        if (srcData.isDirectory) copyTree(srcData, dataDir)
-
         val deDir = BEnvironment.getDeDataDir(pkg, target)
-        prepareDestTree(deDir, "data_de")
-        val srcDe = File(cloneDir, "data_de")
-        if (srcDe.isDirectory) copyTree(srcDe, deDir)
-        if (deDir.exists()) fixPerms(deDir)
-
         val ext = runCatching { BEnvironment.getExternalDataDir(pkg, target) }.getOrNull()
-        prepareDestTree(ext, "external_data")
-        val srcExt = File(cloneDir, "external_data")
-        if (ext != null && srcExt.isDirectory) copyTree(srcExt, ext)
-
         val obb = runCatching { BEnvironment.getExternalObbDir(pkg, target) }.getOrNull()
-        prepareDestTree(obb, "external_obb")
-        val srcObb = File(cloneDir, "external_obb")
-        if (obb != null && srcObb.isDirectory) copyTree(srcObb, obb)
-
-        fixPerms(dataDir)
+        val stagedBackups = ArrayList<Pair<File, File>>()
+        fun rollbackStaged() {
+            for ((destDir, bakDir) in stagedBackups) {
+                try {
+                    if (bakDir.isDirectory) {
+                        deleteRecursivelySafe(destDir)
+                        if (!bakDir.renameTo(destDir)) {
+                            destDir.mkdirs()
+                            copyTree(bakDir, destDir)
+                            deleteRecursivelySafe(bakDir)
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        fun cleanupStaged() {
+            for ((_, bakDir) in stagedBackups) {
+                deleteRecursivelySafe(bakDir)
+            }
+        }
+        try {
+            val treeSpecs = listOf(
+                Triple("data", File(cloneDir, "data"), dataDir),
+                Triple("data_de", File(cloneDir, "data_de"), deDir),
+                Triple("external_data", File(cloneDir, "external_data"), ext),
+                Triple("external_obb", File(cloneDir, "external_obb"), obb),
+            )
+            for ((treeName, _, dest) in treeSpecs) {
+                if (dest != null && dest.isDirectory && p.action == CloneDataPolicy.ACTION_OVERWRITE) {
+                    val parent = dest.parentFile ?: ctx.cacheDir
+                    val bak = File(parent, ".ae_bak_${treeName}_${target}_${dest.name}")
+                    deleteRecursivelySafe(bak)
+                    bak.mkdirs()
+                    copyTree(dest, bak)
+                    stagedBackups += (dest to bak)
+                }
+            }
+            for ((treeName, src, dest) in treeSpecs) {
+                prepareDestTree(dest, treeName)
+                if (dest != null && src.isDirectory) {
+                    copyTree(src, dest)
+                }
+            }
+            if (deDir.exists()) fixPerms(deDir)
+            fixPerms(dataDir)
+            cleanupStaged()
+        } catch (t: Throwable) {
+            rollbackStaged()
+            throw t
+        }
 
         val appDir = BEnvironment.getAppDir(pkg)
         File(cloneDir, "apk").listFiles()?.forEach { f ->
@@ -475,9 +724,25 @@ object CloneDataBackup {
                     val e = zis.nextEntry ?: break
                     val name = CloneDataPolicy.normalizePath(e.name)
                     if (name == "manifest.json") {
-                        val text = zis.readBytes().toString(Charsets.UTF_8)
+                        if (e.size > MAX_MANIFEST_BYTES) {
+                            zis.closeEntry()
+                            return null
+                        }
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > MAX_MANIFEST_BYTES) {
+                                zis.closeEntry()
+                                return null
+                            }
+                            out.write(buf, 0, n)
+                        }
                         zis.closeEntry()
-                        return JSONObject(text)
+                        return JSONObject(out.toString("UTF-8"))
                     }
                     zis.closeEntry()
                 }
@@ -491,9 +756,15 @@ object CloneDataBackup {
 
     private fun unzipSafe(zipFile: File, dest: File) {
         val destCanon = dest.canonicalFile
+        var entryCount = 0
+        var totalBytes = 0L
         ZipInputStream(BufferedInputStream(FileInputStream(zipFile), bufSize)).use { zis ->
             while (true) {
                 val e = zis.nextEntry ?: break
+                entryCount++
+                if (entryCount > MAX_UNZIP_ENTRIES) {
+                    throw IOException("备份条目数超过安全限制 ($MAX_UNZIP_ENTRIES)")
+                }
                 val raw = e.name.replace('\\', '/')
                 if (!CloneDataPolicy.isSafeZipEntry(raw)) {
                     zis.closeEntry()
@@ -520,7 +791,18 @@ object CloneDataBackup {
                     out.mkdirs()
                 } else {
                     out.parentFile?.mkdirs()
-                    FileOutputStream(out).use { os -> zis.copyTo(os, bufSize) }
+                    val buf = ByteArray(bufSize)
+                    FileOutputStream(out).use { os ->
+                        while (true) {
+                            val read = zis.read(buf)
+                            if (read <= 0) break
+                            totalBytes += read
+                            if (totalBytes > MAX_UNZIP_BYTES) {
+                                throw IOException("解压总大小超过 4GB 安全限制")
+                            }
+                            os.write(buf, 0, read)
+                        }
+                    }
                 }
                 zis.closeEntry()
             }
@@ -624,15 +906,7 @@ object CloneDataBackup {
         }
     }
 
-    private fun isSymlink(f: File): Boolean = try {
-        Files.isSymbolicLink(f.toPath())
-    } catch (_: Throwable) {
-        try {
-            f.absoluteFile.canonicalPath != f.absoluteFile.path
-        } catch (_: Throwable) {
-            false
-        }
-    }
+    private fun isSymlink(f: File): Boolean = FileIoCompat.isSymlink(f)
 
     private fun stopQuiet(pkg: String, userId: Int) {
         try {

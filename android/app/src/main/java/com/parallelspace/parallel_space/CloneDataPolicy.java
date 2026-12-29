@@ -30,6 +30,25 @@ public final class CloneDataPolicy {
 
     private CloneDataPolicy() {}
 
+    /** 检查包名是否安全（禁止路径分隔符、..、空白、控制字符或空包名）。 */
+    public static boolean isSafePackageName(String pkg) {
+        if (pkg == null) return false;
+        String p = pkg.trim();
+        if (p.isEmpty() || p.length() > 200) return false;
+        if (p.startsWith(".") || p.endsWith(".") || p.contains("..")) return false;
+        for (int i = 0; i < p.length(); i++) {
+            char c = p.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_'
+                    || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     /** 规范化归档内相对路径：反斜杠改斜杠，去掉首尾斜杠。 */
     public static String normalizePath(String relative) {
         if (relative == null) return "";
@@ -169,6 +188,10 @@ public final class CloneDataPolicy {
             CloneRef b = backup.get(i);
             if (b.packageName.isEmpty()) {
                 out.add(new PlanItem(i, b.packageName, b.userId, -1, ACTION_ERROR, "", false, "缺少包名"));
+                continue;
+            }
+            if (!isSafePackageName(b.packageName)) {
+                out.add(new PlanItem(i, b.packageName, b.userId, -1, ACTION_ERROR, "", false, "包名格式不合法"));
                 continue;
             }
             String srcKey = CloneRef.key(b.packageName, b.userId);
@@ -356,14 +379,6 @@ public final class CloneDataPolicy {
     }
 
     static boolean isSymlink(File f) {
-        try {
-            return java.nio.file.Files.isSymbolicLink(f.toPath());
-        } catch (Throwable t) {
-            try {
-                return !f.getAbsoluteFile().getCanonicalPath().equals(f.getAbsoluteFile().getPath());
-            } catch (Throwable t2) {
-                return false;
-            }
-        }
+        return FileIoCompat.isSymlink(f);
     }
 }

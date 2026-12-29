@@ -1,0 +1,7 @@
+﻿# 复制为 scripts/agent.local.ps1（已被 .gitignore 忽略，切勿提交到 Git）
+@{
+  AgentToken     = 'lnau_YOUR_AGENT_TOKEN_HERE'
+  AppKey         = 'parallel-space'
+  PackageName    = 'com.parallelspace.parallel_space'
+  ServiceBaseUrl = 'https://app.liunianai.cn'
+}

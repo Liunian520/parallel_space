@@ -63,10 +63,14 @@ class ToolboxOverlayService : Service() {
     private var root: FrameLayout? = null
     private var card: LinearLayout? = null
     private var bubble: View? = null
+    private var dockTab: View? = null
     /** 展开时全屏透明遮罩：点面板外收起；避免 WATCH_OUTSIDE。 */
     private var scrim: View? = null
     private var lp: WindowManager.LayoutParams? = null
     private var expanded = false
+    private var docked = false
+    private var viewAddedToWm = false
+    private var dockSide = ToolboxEdgeDockPolicy.Side.RIGHT
     private var mode = Mode.TOOLS
     /** 密码本二级页：正在查看的条目 id；空表示在备注名列表。 */
     private var vaultDetailId: String = ""
@@ -75,6 +79,8 @@ class ToolboxOverlayService : Service() {
     private var uid = ""
     private var launchedAt = 0L
     private var lastSeenClientAt = 0L
+    private var lastCloneForegroundAt = 0L
+    private var sawResumedSinceLaunch = false
     private var resolvedLabel: String = ""
     private var resolvedIcon: Drawable? = null
     private val vaultCache = AtomicReference<List<VaultStore.Entry>>(emptyList())
@@ -96,6 +102,37 @@ class ToolboxOverlayService : Service() {
     private var bubbleY = 0
     private var expandedAt = 0L
     private var vaultChangedListener: (() -> Unit)? = null
+    @Volatile private var destroyed = false
+    @Volatile private var activeTotpSecret: String = ""
+    private var activeTotpValueTv: TextView? = null
+    private var activeTotpCountdownTv: TextView? = null
+
+    private val totpTick = object : Runnable {
+        override fun run() {
+            if (!expanded || mode != Mode.VAULT_DETAIL || activeTotpSecret.isBlank()) return
+            val code = TotpEngine.generate(activeTotpSecret, System.currentTimeMillis() / 1000L)
+            if (code != null) {
+                activeTotpValueTv?.text = TotpEngine.formatCode(code.code)
+                activeTotpCountdownTv?.text = "${code.remainingSeconds}s"
+            }
+            handler.postDelayed(this, 1_000L)
+        }
+    }
+
+    private fun startTotpTick(secret: String, valueTv: TextView, secTv: TextView) {
+        handler.removeCallbacks(totpTick)
+        activeTotpSecret = secret
+        activeTotpValueTv = valueTv
+        activeTotpCountdownTv = secTv
+        handler.postDelayed(totpTick, 1_000L)
+    }
+
+    private fun stopTotpTick() {
+        handler.removeCallbacks(totpTick)
+        activeTotpSecret = ""
+        activeTotpValueTv = null
+        activeTotpCountdownTv = null
+    }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -108,41 +145,84 @@ class ToolboxOverlayService : Service() {
         }
     }
 
+    private val debounceCheck = Runnable {
+        if (!destroyed) {
+            try {
+                tickOnce()
+            } catch (t: Throwable) {
+                Log.w(TAG, "debounce tick failed", t)
+            }
+        }
+    }
+
+    private val immediateEval = Runnable {
+        if (!destroyed) {
+            try {
+                tickOnce()
+            } catch (t: Throwable) {
+                Log.w(TAG, "immediate tick failed", t)
+            }
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        destroyed = false
+        activeInstance = this
         ToolboxCrashLog.installHandler(this, "overlay")
         ToolboxCrashLog.append(this, "INFO", "overlay onCreate sdk=${Build.VERSION.SDK_INT}")
         registerVaultListener()
     }
 
+    private fun startForegroundSafely() {
+        try {
+            val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(), type)
+        } catch (t: Throwable) {
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(), 0)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        destroyed = false
         A11yKeeper.ensure(this, "toolbox")
         if (intent?.action == ACTION_USER_STOP) {
+            startForegroundSafely()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             ToolboxCrashLog.append(this, "INFO", "stopSelf reason=user_stop_intent")
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         val incoming = intent?.getStringExtra("pkg")?.takeIf { it.isNotBlank() }
         if (incoming != null) {
-            pkg = incoming
-            uid = intent?.getStringExtra("uid")?.takeIf { it.isNotBlank() } ?: CloneId.of(incoming, 0)
+            val incomingUid = intent.getStringExtra("uid")?.takeIf { it.isNotBlank() } ?: CloneId.of(incoming, 0)
+            applyTargetClone(incoming, incomingUid)
+            if (resolvedLabel.isBlank() && pkg.isNotBlank()) resolveAppInfoAsync(pkg)
             launchedAt = SystemClock.elapsedRealtime()
             lastSeenClientAt = launchedAt
-            resolveAppInfoAsync(pkg)
+            sawResumedSinceLaunch = CloneViewBridge.hasResumedClone()
+            lastCloneForegroundAt = if (sawResumedSinceLaunch) launchedAt else 0L
             ToolboxCrashLog.append(this, "INFO", "start pkg=$pkg")
         } else if (pkg.isBlank()) {
             pkg = ToolboxController.lastPackage(this)
             uid = ToolboxController.lastUid(this).ifBlank { if (pkg.isNotBlank()) CloneId.of(pkg, 0) else "" }
             if (pkg.isNotBlank()) resolveAppInfoAsync(pkg)
+            sawResumedSinceLaunch = CloneViewBridge.hasResumedClone()
+            lastCloneForegroundAt = if (sawResumedSinceLaunch) SystemClock.elapsedRealtime() else 0L
             ToolboxCrashLog.append(this, "INFO", "restart sticky pkg=$pkg flags=$flags")
         }
         if (launchedAt == 0L) launchedAt = SystemClock.elapsedRealtime()
         // 仅在明确关闭时停；悬浮窗权限瞬假不在 onStart 拆服务（交给 tick 防抖）
         if (!ToolboxController.enabled(this)) {
+            startForegroundSafely()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             ToolboxCrashLog.append(this, "WARN", "stop onStart reason=enabled_false")
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         try {
@@ -156,15 +236,19 @@ class ToolboxOverlayService : Service() {
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(), 0)
             } catch (t2: Throwable) {
                 ToolboxCrashLog.append(this, "ERROR", "startForeground fallback failed", t2)
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
         }
-        ToolboxController.onVaultAuthedListener = { handler.post { rebuild("vault_authed") } }
+        ToolboxController.onVaultAuthedListener = {
+            handler.post {
+                if (destroyed) return@post
+                VaultStore.invalidateCache()
+                refreshVaultAsync(thenRebuild = true)
+            }
+        }
         handler.removeCallbacks(tick)
         handler.post(tick)
-        // 系统杀进程后以 null intent 重启时，立刻尝试恢复气泡
-        handler.post { ensureView(force = root == null || root?.isAttachedToWindow != true) }
         return START_STICKY
     }
 
@@ -184,8 +268,11 @@ class ToolboxOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        if (activeInstance === this) activeInstance = null
         ToolboxCrashLog.append(this, "INFO", "overlay onDestroy pkg=$pkg")
-        handler.removeCallbacks(tick)
+        handler.removeCallbacksAndMessages(null)
+        stopTotpTick()
         cancelIdleDim()
         try {
             edgeAnimator?.cancel()
@@ -199,44 +286,153 @@ class ToolboxOverlayService : Service() {
         super.onDestroy()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        handler.post {
+            if (destroyed) return@post
+            val params = lp ?: return@post
+            val view = root ?: return@post
+            if (expanded) {
+                positionPanel()
+                return@post
+            }
+            val sw = screenWidth()
+            val bubbleSize = dp(48)
+            val tabW = dp(22)
+            val tabH = dp(58)
+            if (docked) {
+                bubbleX = ToolboxEdgeDockPolicy.snapBubbleX(dockSide, sw, bubbleSize, dp(6))
+                bubbleY = ToolboxEdgeDockPolicy.clampY(bubbleY, usableMinY(), usableMaxY(bubbleSize))
+                params.x = ToolboxEdgeDockPolicy.dockedTabX(dockSide, sw, tabW)
+                params.y = ToolboxEdgeDockPolicy.dockedTabY(bubbleY, bubbleSize, tabH, usableMinY(), usableMaxY(tabH))
+                (dockTab?.background)?.let { dockTab?.background = dockTabDrawable(Palette(this), dockSide) }
+                try {
+                    if (view.isAttachedToWindow) wm?.updateViewLayout(view, params)
+                } catch (_: Throwable) {}
+            } else {
+                snapToEdge(quickDockOnEdge = false)
+            }
+        }
+    }
+
+    private fun applyTargetClone(newPkg: String, newUid: String) {
+        val cleanPkg = newPkg.trim()
+        val cleanUid = newUid.trim().ifBlank { if (cleanPkg.isNotBlank()) CloneId.of(cleanPkg, 0) else "" }
+        val pkgChanged = cleanPkg.isNotBlank() && cleanPkg != pkg
+        val uidChanged = cleanUid.isNotBlank() && cleanUid != uid
+        if (cleanPkg.isNotBlank()) pkg = cleanPkg
+        if (cleanUid.isNotBlank()) uid = cleanUid
+        if (pkgChanged) {
+            resolvedLabel = ""
+            resolvedIcon = null
+            resolveAppInfoAsync(pkg)
+        } else if (uidChanged && expanded) {
+            requestRebuild("clone_uid_changed")
+        }
+    }
+
+    private fun scheduleImmediateEval(reason: String) {
+        if (destroyed) return
+        ToolboxCrashLog.append(this, "INFO", "scheduleImmediateEval reason=$reason")
+        handler.removeCallbacks(immediateEval)
+        handler.post(immediateEval)
+    }
+
+    private fun onCloneActiveFromBridge(newPkg: String, newUid: String) {
+        if (destroyed) return
+        handler.post {
+            if (destroyed) return@post
+            if (newPkg.isNotBlank()) {
+                applyTargetClone(newPkg, newUid)
+            }
+            sawResumedSinceLaunch = true
+            lastCloneForegroundAt = SystemClock.elapsedRealtime()
+            tickOnce()
+        }
+    }
+
     private fun tickOnce() {
         if (maybeStopForDeny()) return
         val now = SystemClock.elapsedRealtime()
-        val client = anyClient()
-        if (client) lastSeenClientAt = now
-
-        val wantShow = shouldShow(now, client)
-        if (wantShow) {
-            // 看门狗：该显示时若气泡丢了（addView 失败 / 被系统摘掉），重新挂上
-            if (root == null || root?.isAttachedToWindow != true) {
-                logWatch("bubble missing while wantShow; re-adding client=$client")
-                ToolboxCrashLog.append(this, "WARN", "watchdog re-add bubble client=$client attached=${root?.isAttachedToWindow}")
-                ensureView(force = true)
-            } else {
-                ensureView(force = false)
+        val fg = CloneViewBridge.foregroundClone()
+        if (fg != null) {
+            if (fg.pkg.isNotBlank()) {
+                applyTargetClone(fg.pkg, CloneId.of(fg.pkg, fg.userId))
             }
-            return
+            sawResumedSinceLaunch = true
+            lastCloneForegroundAt = now
+        }
+        val legacyClient = anyClient()
+        if (legacyClient) lastSeenClientAt = now
+
+        val enabled = ToolboxController.enabled(this)
+        val overlayAllowed = OemAdapter.canDrawOverlay(this)
+        val onlyInClone = ToolboxController.onlyInClone(this)
+        val inputs = ToolboxVisibilityPolicy.Inputs().apply {
+            this.enabled = enabled
+            this.overlayAllowed = overlayAllowed
+            this.onlyInClone = onlyInClone
+            this.expanded = this@ToolboxOverlayService.expanded
+            this.vaultAuthActive = ToolboxController.isVaultAuthActive()
+            this.hostUiForeground = ToolboxController.isHostUiForeground()
+            this.cloneResumed = fg != null
+            this.cloneProcessForeground = cloneProcessForeground()
+            this.anyCloneAppProcess = anyCloneAppProcess()
+            this.anyLegacyClient = legacyClient
+            this.sawResumedSinceLaunch = this@ToolboxOverlayService.sawResumedSinceLaunch
+            this.hasTargetPkg = pkg.isNotBlank()
+            this.nowMs = now
+            this.launchedAtMs = launchedAt
+            this.lastCloneForegroundAtMs = lastCloneForegroundAt
+            this.lastAnyClientAtMs = lastSeenClientAt
         }
 
-        // 面板展开或编辑 Activity 打开：绝不因「分身不可见」拆窗
-        if (expanded) {
-            ensureView(force = root == null || root?.isAttachedToWindow != true)
-            return
-        }
-
-        val quietFor = now - lastSeenClientAt.coerceAtLeast(launchedAt)
-        if (quietFor > STOP_AFTER_MS && !client) {
-            logWatch("no clone for ${quietFor}ms; stopSelf")
-            ToolboxCrashLog.append(this, "INFO", "stopSelf reason=quiet quiet=${quietFor}ms")
-            stopSelf()
-            return
-        }
-        // 分身短暂切后台：只收起面板，保留气泡；超过 HIDE_AFTER 再摘气泡，服务仍活着方便回来
-        // HyperOS 上进程列表经常空，quiet 计时用 STICKY 护着，不会刚开分身就被摘掉
-        if (quietFor > HIDE_AFTER_MS) {
-            if (root != null) {
-                logWatch("clone quiet ${quietFor}ms; hide bubble (service stays)")
-                hideOverlay("tick_hide quiet=${quietFor}ms")
+        when (ToolboxVisibilityPolicy.evaluate(inputs)) {
+            ToolboxVisibilityPolicy.Action.SHOW -> {
+                handler.removeCallbacks(debounceCheck)
+                if (root == null || root?.isAttachedToWindow != true) {
+                    logWatch("bubble missing while SHOW; re-adding pkg=$pkg onlyInClone=$onlyInClone")
+                    ToolboxCrashLog.append(
+                        this,
+                        "WARN",
+                        "watchdog add bubble pkg=$pkg onlyInClone=$onlyInClone attached=${root?.isAttachedToWindow}",
+                    )
+                    ensureView(force = true)
+                } else {
+                    ensureView(force = false)
+                }
+            }
+            ToolboxVisibilityPolicy.Action.KEEP_CURRENT -> {
+                val remMs = ToolboxVisibilityPolicy.remainingOutsideDebounceMs(inputs)
+                handler.removeCallbacks(debounceCheck)
+                if (remMs > 0L) {
+                    handler.postDelayed(debounceCheck, remMs + 40L)
+                }
+            }
+            ToolboxVisibilityPolicy.Action.HIDE -> {
+                handler.removeCallbacks(debounceCheck)
+                if (expanded || root != null) {
+                    if (expanded) {
+                        expanded = false
+                        mode = Mode.TOOLS
+                        stopTotpTick()
+                    }
+                    if (root != null) {
+                        val reason = when {
+                            !enabled || !overlayAllowed -> "perm_or_disabled"
+                            onlyInClone -> "outside_clone"
+                            else -> "tick_hide"
+                        }
+                        logWatch("hide overlay reason=$reason")
+                        hideOverlay(reason)
+                    }
+                }
+            }
+            ToolboxVisibilityPolicy.Action.STOP_SERVICE -> {
+                handler.removeCallbacks(debounceCheck)
+                logWatch("no clone active; stopSelf")
+                ToolboxCrashLog.append(this, "INFO", "stopSelf reason=policy_quiet pkg=$pkg onlyInClone=$onlyInClone")
+                stopSelf()
             }
         }
     }
@@ -305,22 +501,20 @@ class ToolboxOverlayService : Service() {
         return true
     }
 
-    private fun shouldShow(now: Long = SystemClock.elapsedRealtime(), client: Boolean = anyClient()): Boolean {
-        if (!ToolboxController.enabled(this) || !OemAdapter.canDrawOverlay(this)) return false
-        if (clientVisible()) return true
-        if (client) return true // 有分身进程就保留，避免焦点切到悬浮窗后被误判为不可见
-        // HyperOS 常让 getRunningAppProcesses 看不到 :pN；启动后 STICKY_MS 内即使列表空也继续显示
-        if (pkg.isNotBlank()) {
-            val sinceLaunch = now - launchedAt
-            val sinceSeen = now - lastSeenClientAt.coerceAtLeast(launchedAt)
-            if (sinceLaunch < STICKY_MS || sinceSeen < STICKY_MS) return true
-        }
-        return now - launchedAt < GRACE_MS && pkg.isNotBlank()
+    private fun cloneProcessForeground(): Boolean = processes().any { p ->
+        isCloneAppProcess(p.processName) &&
+            !CloneViewBridge.isPidTracked(p.pid) &&
+            p.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
     }
 
-    private fun clientVisible(): Boolean = processes().any { p ->
-        isClientProcess(p.processName) &&
-            p.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+    private fun anyCloneAppProcess(): Boolean {
+        if (processes().any { isCloneAppProcess(it.processName) }) return true
+        return anyClientViaProc()
+    }
+
+    private fun isCloneAppProcess(name: String?): Boolean {
+        if (name.isNullOrBlank()) return false
+        return name.startsWith("$packageName:p")
     }
 
     private fun anyClient(): Boolean {
@@ -393,6 +587,10 @@ class ToolboxOverlayService : Service() {
         wm = window
         val pal = Palette(this)
         val bubbleSize = dp(48)
+        val tabW = dp(22)
+        val tabH = dp(58)
+        val prefs = getSharedPreferences("toolbox", Context.MODE_PRIVATE)
+        dockSide = ToolboxEdgeDockPolicy.parseSide(prefs.getString("side", null))
         val bubbleView = FrameLayout(this).apply {
             background = bubbleDrawable(pal, idle = false)
             elevation = dp(6).toFloat()
@@ -406,6 +604,24 @@ class ToolboxOverlayService : Service() {
             addView(icon, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         }
         bubble = bubbleView
+        val tabView = FrameLayout(this).apply {
+            background = dockTabDrawable(pal, dockSide)
+            elevation = dp(4).toFloat()
+            contentDescription = "展开贴边工具箱"
+            alpha = 0.9f
+            visibility = View.GONE
+            val grip = View(this@ToolboxOverlayService).apply {
+                background = round(0xCCFFFFFF.toInt(), dp(2).toFloat())
+            }
+            addView(
+                grip,
+                FrameLayout.LayoutParams(dp(3), dp(22)).apply {
+                    gravity = Gravity.CENTER
+                },
+            )
+        }
+        dockTab = tabView
+        docked = false
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = panelBg(pal)
@@ -445,6 +661,7 @@ class ToolboxOverlayService : Service() {
             ),
         )
         holder.addView(bubbleView, FrameLayout.LayoutParams(bubbleSize, bubbleSize))
+        holder.addView(tabView, FrameLayout.LayoutParams(tabW, tabH))
         holder.addView(
             panel,
             FrameLayout.LayoutParams(dp(320), FrameLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -452,7 +669,23 @@ class ToolboxOverlayService : Service() {
             },
         )
         root = holder
-        val prefs = getSharedPreferences("toolbox", Context.MODE_PRIVATE)
+        val sw = screenWidth()
+        val hasSavedX = prefs.contains("x")
+        val rawX = if (hasSavedX) {
+            prefs.getInt("x", 0)
+        } else {
+            ToolboxEdgeDockPolicy.snapBubbleX(ToolboxEdgeDockPolicy.Side.RIGHT, sw, bubbleSize, dp(6))
+        }
+        val rawY = if (prefs.contains("y")) {
+            prefs.getInt("y", 0)
+        } else {
+            (screenHeight() * ToolboxEdgeDockPolicy.DEFAULT_Y_FRACTION).toInt()
+        }
+        if (hasSavedX) {
+            dockSide = ToolboxEdgeDockPolicy.decideSide(rawX, bubbleSize, sw)
+        }
+        val initialX = ToolboxEdgeDockPolicy.snapBubbleX(dockSide, sw, bubbleSize, dp(6))
+        val initialY = ToolboxEdgeDockPolicy.clampY(rawY, usableMinY(), usableMaxY(bubbleSize))
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -462,8 +695,8 @@ class ToolboxOverlayService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = prefs.getInt("x", screenWidth() - bubbleSize - dp(12))
-            y = prefs.getInt("y", dp(160))
+            x = initialX
+            y = initialY
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
             // 明确不要 NOT_TOUCHABLE
             dimAmount = 0f
@@ -472,18 +705,34 @@ class ToolboxOverlayService : Service() {
         bubbleX = params.x
         bubbleY = params.y
         bubbleView.setOnTouchListener(dragListener { toggle() })
+        tabView.setOnTouchListener(dockDragListener())
+        bubbleView.visibility = if (expanded || docked) View.GONE else View.VISIBLE
+        tabView.visibility = if (!expanded && docked) View.VISIBLE else View.GONE
+        panel.visibility = if (expanded) View.VISIBLE else View.GONE
+        scrimView.visibility = if (expanded) View.VISIBLE else View.GONE
+        if (expanded) {
+            params.width = WindowManager.LayoutParams.MATCH_PARENT
+            params.height = WindowManager.LayoutParams.MATCH_PARENT
+            params.x = 0
+            params.y = 0
+            params.flags = expandedFlags()
+            rebuild("ensure_view")
+            positionPanel()
+        }
         try {
             window.addView(holder, params)
-            logWindow("addView_bubble", params)
-            applyVisibility()
-            scheduleIdleDim()
-            ToolboxCrashLog.append(this, "INFO", "addView ok x=${params.x} y=${params.y} pkg=$pkg flags=${flagString(params.flags)}")
+            viewAddedToWm = true
+            logWindow(if (expanded) "addView_expanded" else "addView_bubble", params)
+            if (!expanded) scheduleIdleDim()
+            ToolboxCrashLog.append(this, "INFO", "addView ok x=${params.x} y=${params.y} side=$dockSide pkg=$pkg flags=${flagString(params.flags)}")
         } catch (t: Throwable) {
             Log.w(TAG, "addView failed", t)
             ToolboxCrashLog.append(this, "ERROR", "addView failed", t)
+            viewAddedToWm = false
             root = null
             card = null
             bubble = null
+            dockTab = null
             scrim = null
             // 下一 tick 看门狗会再试
         }
@@ -500,18 +749,25 @@ class ToolboxOverlayService : Service() {
 
     private fun removeView() {
         viewGen++
+        stopTotpTick()
         cancelIdleDim()
         try {
             edgeAnimator?.cancel()
         } catch (_: Throwable) {
         }
         edgeAnimator = null
-        val view = root ?: return
+        val view = root ?: run {
+            viewAddedToWm = false
+            return
+        }
         val b = bubble
         val c = card
+        docked = false
+        viewAddedToWm = false
         root = null
         card = null
         bubble = null
+        dockTab = null
         scrim = null
         try {
             b?.animate()?.cancel()
@@ -538,10 +794,27 @@ class ToolboxOverlayService : Service() {
 
     private fun expand() {
         try {
+            try {
+                edgeAnimator?.cancel()
+            } catch (_: Throwable) {
+            }
+            edgeAnimator = null
             val params = lp
-            if (params != null) {
-                bubbleX = params.x
-                bubbleY = params.y
+            val bubbleSize = dp(48)
+            val sw = screenWidth()
+            if (docked) {
+                bubbleX = ToolboxEdgeDockPolicy.snapBubbleX(dockSide, sw, bubbleSize, dp(6))
+                bubbleY = ToolboxEdgeDockPolicy.undockBubbleY(
+                    params?.y ?: bubbleY,
+                    bubbleSize,
+                    dp(58),
+                    usableMinY(),
+                    usableMaxY(bubbleSize),
+                )
+                docked = false
+            } else if (params != null) {
+                bubbleX = ToolboxEdgeDockPolicy.clampY(params.x, 0, (sw - bubbleSize).coerceAtLeast(0))
+                bubbleY = ToolboxEdgeDockPolicy.clampY(params.y, usableMinY(), usableMaxY(bubbleSize))
             }
             expanded = true
             expandedAt = SystemClock.elapsedRealtime()
@@ -561,11 +834,17 @@ class ToolboxOverlayService : Service() {
 
     private fun collapse() {
         try {
+            try {
+                edgeAnimator?.cancel()
+            } catch (_: Throwable) {
+            }
+            edgeAnimator = null
             expanded = false
             mode = Mode.TOOLS
+            stopTotpTick()
             card?.animate()?.cancel()
             applyVisibility()
-            scheduleIdleDim()
+            scheduleIdleDim(ToolboxEdgeDockPolicy.COLLAPSE_DOCK_DELAY_MS)
         } catch (t: Throwable) {
             ToolboxCrashLog.append(this, "ERROR", "collapse failed", t)
         }
@@ -580,7 +859,8 @@ class ToolboxOverlayService : Service() {
         try {
             val params = lp ?: return
             val view = root ?: return
-            bubble?.visibility = if (expanded) View.GONE else View.VISIBLE
+            bubble?.visibility = if (expanded || docked) View.GONE else View.VISIBLE
+            dockTab?.visibility = if (!expanded && docked) View.VISIBLE else View.GONE
             card?.visibility = if (expanded) View.VISIBLE else View.GONE
             scrim?.visibility = if (expanded) View.VISIBLE else View.GONE
             if (expanded) {
@@ -592,6 +872,9 @@ class ToolboxOverlayService : Service() {
                 rebuild("apply_visibility")
                 positionPanel()
             } else {
+                val bubbleSize = dp(48)
+                bubbleX = ToolboxEdgeDockPolicy.snapBubbleX(dockSide, screenWidth(), bubbleSize, dp(6))
+                bubbleY = ToolboxEdgeDockPolicy.clampY(bubbleY, usableMinY(), usableMaxY(bubbleSize))
                 params.width = WindowManager.LayoutParams.WRAP_CONTENT
                 params.height = WindowManager.LayoutParams.WRAP_CONTENT
                 params.x = bubbleX
@@ -609,20 +892,25 @@ class ToolboxOverlayService : Service() {
     private fun reattach(view: View, params: WindowManager.LayoutParams, reason: String) {
         val w = wm ?: return
         try {
-            if (view.isAttachedToWindow) {
+            if (view.isAttachedToWindow || viewAddedToWm) {
                 try {
                     w.removeViewImmediate(view)
                 } catch (t: Throwable) {
                     ToolboxCrashLog.append(this, "WARN", "reattach remove failed reason=$reason", t)
                 }
+                viewAddedToWm = false
             }
             w.addView(view, params)
+            viewAddedToWm = true
             logWindow("reattach_$reason", params)
         } catch (t: Throwable) {
             ToolboxCrashLog.append(this, "ERROR", "reattach add failed reason=$reason", t)
             // 退回 updateViewLayout
             try {
-                if (view.isAttachedToWindow) w.updateViewLayout(view, params)
+                if (view.isAttachedToWindow || viewAddedToWm) {
+                    w.updateViewLayout(view, params)
+                    viewAddedToWm = true
+                }
                 logWindow("reattach_fallback_update_$reason", params)
             } catch (t2: Throwable) {
                 ToolboxCrashLog.append(this, "ERROR", "reattach fallback failed", t2)
@@ -744,18 +1032,15 @@ class ToolboxOverlayService : Service() {
 
     private var idleDimRunnable: Runnable? = null
 
-    private fun scheduleIdleDim() {
+    private fun scheduleIdleDim(delayMs: Long = ToolboxEdgeDockPolicy.IDLE_DOCK_DELAY_MS) {
         cancelIdleDim()
-        if (expanded) return
+        if (expanded || docked) return
         val r = Runnable {
-            val b = bubble ?: return@Runnable
-            if (expanded) return@Runnable
-            b.animate().alpha(0.55f).setDuration(280).start()
-            // 半隐到屏幕边缘
-            snapToEdge(halfHide = true)
+            if (expanded || docked || touchActive || destroyed) return@Runnable
+            dockToEdge()
         }
         idleDimRunnable = r
-        handler.postDelayed(r, 2_500L)
+        handler.postDelayed(r, delayMs)
     }
 
     private fun cancelIdleDim() {
@@ -765,32 +1050,61 @@ class ToolboxOverlayService : Service() {
         bubble?.alpha = 1f
     }
 
-    private fun snapToEdge(halfHide: Boolean = false) {
+    private fun dockToEdge() {
         val params = lp ?: return
         val view = root ?: return
         val b = bubble ?: return
+        val tab = dockTab ?: return
+        if (expanded || docked || touchActive || destroyed) return
         val size = b.width.takeIf { it > 0 } ?: dp(48)
         val sw = screenWidth()
-        val mid = params.x + size / 2
-        val left = mid < sw / 2
-        // 半隐只露出 2/3，避免看起来像「气泡消失」
-        val target = if (left) {
-            if (halfHide) -(size / 3) else dp(8)
-        } else {
-            if (halfHide) sw - size * 2 / 3 else (sw - size - dp(8)).coerceAtLeast(0)
-        }
-        val start = params.x
+        dockSide = ToolboxEdgeDockPolicy.decideSide(params.x, size, sw)
         val gen = viewGen
         try {
             edgeAnimator?.cancel()
         } catch (_: Throwable) {
         }
-        val anim = android.animation.ValueAnimator.ofInt(start, target)
+        val slideDest = if (dockSide == ToolboxEdgeDockPolicy.Side.LEFT) 0 else (sw - size).coerceAtLeast(0)
+        val startX = params.x
+        val clampedY = ToolboxEdgeDockPolicy.clampY(params.y, usableMinY(), usableMaxY(size))
+        bubbleX = ToolboxEdgeDockPolicy.snapBubbleX(dockSide, sw, size, dp(6))
+        bubbleY = clampedY
+        saveToolboxPosition(bubbleX, bubbleY, dockSide)
+
+        val finishDock = {
+            if (gen == viewGen && !expanded && !touchActive && !destroyed) {
+                docked = true
+                b.visibility = View.GONE
+                b.alpha = 1f
+                tab.background = dockTabDrawable(Palette(this), dockSide)
+                tab.visibility = View.VISIBLE
+                val tabW = dp(22)
+                val tabH = dp(58)
+                params.x = ToolboxEdgeDockPolicy.dockedTabX(dockSide, screenWidth(), tabW)
+                params.y = ToolboxEdgeDockPolicy.dockedTabY(
+                    bubbleY,
+                    size,
+                    tabH,
+                    usableMinY(),
+                    usableMaxY(tabH),
+                )
+                params.width = WindowManager.LayoutParams.WRAP_CONTENT
+                params.height = WindowManager.LayoutParams.WRAP_CONTENT
+                reattach(view, params, "dock")
+            }
+        }
+
+        if (startX == slideDest) {
+            params.y = clampedY
+            finishDock()
+            return
+        }
+        val anim = android.animation.ValueAnimator.ofInt(startX, slideDest)
         edgeAnimator = anim
-        anim.duration = 220
-        anim.interpolator = android.view.animation.OvershootInterpolator(0.8f)
+        anim.duration = 160L
+        anim.interpolator = android.view.animation.DecelerateInterpolator()
         anim.addUpdateListener {
-            if (gen != viewGen) {
+            if (gen != viewGen || expanded || touchActive) {
                 try {
                     anim.cancel()
                 } catch (_: Throwable) {
@@ -798,15 +1112,99 @@ class ToolboxOverlayService : Service() {
                 return@addUpdateListener
             }
             params.x = it.animatedValue as Int
+            params.y = clampedY
             try {
                 if (view.isAttachedToWindow) wm?.updateViewLayout(view, params)
             } catch (_: Throwable) {
             }
         }
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            private var cancelled = false
+            override fun onAnimationCancel(animation: android.animation.Animator) {
+                cancelled = true
+            }
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                if (!cancelled) finishDock()
+            }
+        })
         anim.start()
-        bubbleX = target
-        bubbleY = params.y
-        getSharedPreferences("toolbox", MODE_PRIVATE).edit().putInt("x", target).putInt("y", params.y).apply()
+    }
+
+    private fun snapToEdge(quickDockOnEdge: Boolean = false) {
+        val params = lp ?: return
+        val view = root ?: return
+        val b = bubble ?: return
+        docked = false
+        b.visibility = View.VISIBLE
+        b.alpha = 1f
+        dockTab?.visibility = View.GONE
+        val size = b.width.takeIf { it > 0 } ?: dp(48)
+        val sw = screenWidth()
+        dockSide = ToolboxEdgeDockPolicy.decideSide(params.x, size, sw)
+        val targetX = ToolboxEdgeDockPolicy.snapBubbleX(dockSide, sw, size, dp(6))
+        val targetY = ToolboxEdgeDockPolicy.clampY(params.y, usableMinY(), usableMaxY(size))
+        val startX = params.x
+        val startY = params.y
+        val gen = viewGen
+        try {
+            edgeAnimator?.cancel()
+        } catch (_: Throwable) {
+        }
+        bubbleX = targetX
+        bubbleY = targetY
+        saveToolboxPosition(targetX, targetY, dockSide)
+
+        val dockDelay = if (quickDockOnEdge) {
+            ToolboxEdgeDockPolicy.EDGE_RELEASE_DOCK_DELAY_MS
+        } else {
+            ToolboxEdgeDockPolicy.IDLE_DOCK_DELAY_MS
+        }
+
+        if (startX == targetX && startY == targetY) {
+            scheduleIdleDim(dockDelay)
+            return
+        }
+        val anim = android.animation.ValueAnimator.ofFloat(0f, 1f)
+        edgeAnimator = anim
+        anim.duration = 220L
+        anim.interpolator = android.view.animation.DecelerateInterpolator()
+        anim.addUpdateListener {
+            if (gen != viewGen || expanded || touchActive) {
+                try {
+                    anim.cancel()
+                } catch (_: Throwable) {
+                }
+                return@addUpdateListener
+            }
+            val f = it.animatedValue as Float
+            params.x = (startX + ((targetX - startX) * f)).toInt()
+            params.y = (startY + ((targetY - startY) * f)).toInt()
+            try {
+                if (view.isAttachedToWindow) wm?.updateViewLayout(view, params)
+            } catch (_: Throwable) {
+            }
+        }
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            private var cancelled = false
+            override fun onAnimationCancel(animation: android.animation.Animator) {
+                cancelled = true
+            }
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                if (!cancelled && gen == viewGen && !expanded && !touchActive) {
+                    scheduleIdleDim(dockDelay)
+                }
+            }
+        })
+        anim.start()
+    }
+
+    private fun saveToolboxPosition(x: Int, y: Int, side: ToolboxEdgeDockPolicy.Side) {
+        getSharedPreferences("toolbox", MODE_PRIVATE)
+            .edit()
+            .putInt("x", x)
+            .putInt("y", y)
+            .putString("side", side.name)
+            .apply()
     }
 
     private fun safeRebuild() = rebuild("safe")
@@ -845,6 +1243,7 @@ class ToolboxOverlayService : Service() {
             captureVaultScroll()
             val panel = card ?: return
             if (!expanded) return
+            stopTotpTick()
             panel.removeAllViews()
             when (mode) {
                 Mode.TOOLS -> buildTools(panel)
@@ -927,7 +1326,7 @@ class ToolboxOverlayService : Service() {
                     android.os.FileObserver.MOVED_TO,
             ) {
                 override fun onEvent(event: Int, path: String?) {
-                    if (path != VaultStore.FILE_JSON) return
+                    if (path != VaultStore.FILE_JSON && path != VaultStore.FILE_ENC_V2) return
                     handler.post {
                         try {
                             VaultStore.invalidateCache()
@@ -1062,6 +1461,22 @@ class ToolboxOverlayService : Service() {
                 }
             })
         }
+        val onlyInClone = ToolboxController.onlyInClone(this)
+        panel.addView(
+            toolRow(
+                "工具箱显示范围",
+                if (onlyInClone) {
+                    "当前：仅在分身应用内显示（点击切为全局保留）"
+                } else {
+                    "当前：桌面及其他应用也保留（点击切为仅分身内）"
+                },
+            ) {
+                val next = !ToolboxController.onlyInClone(this)
+                ToolboxController.setOnlyInClone(this, next, syncFlutter = true)
+                rebuild("scope_toggle")
+                toast(if (next) "已设为：仅在分身应用内显示" else "已设为：桌面及其他应用也保留")
+            },
+        )
     }
 
     private fun emptyVault(): LinearLayout {
@@ -1106,7 +1521,17 @@ class ToolboxOverlayService : Service() {
             rebuild("vault_back")
         })
         panel.addView(button("去密码本添加") { openPasswordBook() })
-        if (!OemAdapter.accessibilityOn(this)) {
+        if (VirtualEngine.available) {
+            panel.addView(TextView(this).apply {
+                text = "● 容器内直连填入已就绪（免无障碍即可一键填入虚拟分身）"
+                setTextColor(0xFF2FA866.toInt())
+                textSize = 12f
+                setPadding(dp(4), dp(4), dp(4), dp(2))
+            })
+            if (!OemAdapter.accessibilityOn(this)) {
+                panel.addView(link("可选：开启无障碍（特殊页面兜底）") { openAccessibility() })
+            }
+        } else if (!OemAdapter.accessibilityOn(this)) {
             panel.addView(TextView(this).apply {
                 text = "● 无障碍未开启：点「填入」只能复制，需手动粘贴"
                 setTextColor(0xFFE0A030.toInt())
@@ -1118,7 +1543,25 @@ class ToolboxOverlayService : Service() {
         val all = vaultCache.get()
         val scroll = ScrollView(this)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        if (all.isEmpty()) {
+        if (VaultStore.isLocked(this)) {
+            col.addView(TextView(this).apply {
+                text = "密码本已加密锁定，请先验证身份解锁后再查看或填入账号"
+                setTextColor(Palette(this@ToolboxOverlayService).sub)
+                textSize = 13f
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+            })
+            col.addView(button("解锁密码本") {
+                try {
+                    startActivity(
+                        Intent(this@ToolboxOverlayService, VaultAuthActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                } catch (err: Throwable) {
+                    ToolboxCrashLog.append(this@ToolboxOverlayService, "ERROR", "open VaultAuthActivity failed", err)
+                    toast("无法打开身份验证窗口")
+                }
+            })
+        } else if (all.isEmpty()) {
             col.addView(emptyVault())
         } else {
             panel.addView(TextView(this).apply {
@@ -1237,7 +1680,14 @@ class ToolboxOverlayService : Service() {
             })
             return
         }
-        if (!OemAdapter.accessibilityOn(this)) {
+        if (VirtualEngine.available) {
+            panel.addView(TextView(this).apply {
+                text = "● 已启用容器内直连填入（免无障碍可直填）"
+                setTextColor(0xFF2FA866.toInt())
+                textSize = 12f
+                setPadding(dp(4), dp(4), dp(4), dp(2))
+            })
+        } else if (!OemAdapter.accessibilityOn(this)) {
             panel.addView(TextView(this).apply {
                 text = "● 无障碍未开启：点「填入」只能复制，需手动粘贴"
                 setTextColor(0xFFE0A030.toInt())
@@ -1365,6 +1815,45 @@ class ToolboxOverlayService : Service() {
                 ),
             ))
 
+            if (e.totp.isNotBlank()) {
+                val initTotp = TotpEngine.generate(e.totp, System.currentTimeMillis() / 1000L)
+                val codeTv = TextView(this@ToolboxOverlayService).apply {
+                    text = initTotp?.let { TotpEngine.formatCode(it.code) } ?: "------"
+                    setTextColor(pal.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    typeface = Typeface.MONOSPACE
+                }
+                val secTv = TextView(this@ToolboxOverlayService).apply {
+                    text = initTotp?.let { "${it.remainingSeconds}s" } ?: ""
+                    setTextColor(pal.accent)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(8), 0, 0, 0)
+                }
+                val totpRowContent = LinearLayout(this@ToolboxOverlayService).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(codeTv)
+                    addView(secTv)
+                }
+                addView(fieldRow(
+                    label = "2FA",
+                    customView = totpRowContent,
+                    trailing = listOf(
+                        iconAction(R.drawable.ic_fill_otp, "填入 2FA 验证码") {
+                            tapFeedback(it)
+                            performFillTotp(e.id)
+                        },
+                        iconAction(R.drawable.ic_copy, "复制 2FA 验证码") {
+                            tapFeedback(it)
+                            copyTotp(e.id)
+                        },
+                    ),
+                ))
+                startTotpTick(e.totp, codeTv, secTv)
+            }
+
             addView(primaryFillButton("一键填入") {
                 tapFeedback(it)
                 performFill(e.id)
@@ -1382,6 +1871,7 @@ class ToolboxOverlayService : Service() {
         label: String,
         value: String? = null,
         valueView: TextView? = null,
+        customView: View? = null,
         valueColor: Int = Palette(this).sub,
         trailing: List<View>,
     ): LinearLayout {
@@ -1398,7 +1888,7 @@ class ToolboxOverlayService : Service() {
                 typeface = Typeface.DEFAULT_BOLD
                 layoutParams = LinearLayout.LayoutParams(dp(40), LinearLayout.LayoutParams.WRAP_CONTENT)
             })
-            val vv = valueView ?: TextView(this@ToolboxOverlayService).apply {
+            val vv: View = customView ?: valueView ?: TextView(this@ToolboxOverlayService).apply {
                 text = value.orEmpty()
                 setTextColor(valueColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -1510,12 +2000,53 @@ class ToolboxOverlayService : Service() {
                 ToolboxCrashLog.append(this@ToolboxOverlayService, "INFO", "tap fill result=$r id=$id")
                 handler.post {
                     toast(fillMessage(r))
-                    if (r == "copied" && !OemAdapter.accessibilityOn(this@ToolboxOverlayService)) {
+                    if (r == "copied" && !VirtualEngine.available && !OemAdapter.accessibilityOn(this@ToolboxOverlayService)) {
                         handler.postDelayed({ toast("想自动填入？展开工具箱 → 密码本 → 「开启无障碍」") }, 2200)
                     }
                 }
             }
         }, 360)
+    }
+
+    private fun performFillTotp(id: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPerformFillAt < 1000L) {
+            toast("正在填入，请稍候")
+            return
+        }
+        lastPerformFillAt = now
+        ToolboxCrashLog.append(this, "INFO", "tap fill_totp id=$id")
+        if (expanded) collapse()
+        handler.postDelayed({
+            val decision = VaultLive.onTotp(liveRows(), id, System.currentTimeMillis() / 1000L)
+            when (decision.action) {
+                VaultLive.Action.MISSING -> toast("这条账号已删除或不存在")
+                VaultLive.Action.EMPTY -> toast("没有配置 2FA 密钥")
+                VaultLive.Action.COPY -> runBg {
+                    val r = try {
+                        ToolboxController.fillTotpCode(this@ToolboxOverlayService, decision.text)
+                    } catch (t: Throwable) {
+                        ToolboxCrashLog.append(this@ToolboxOverlayService, "ERROR", "tap fill_totp crashed", t)
+                        "error"
+                    }
+                    ToolboxCrashLog.append(this@ToolboxOverlayService, "INFO", "tap fill_totp result=$r id=$id")
+                    handler.post { toast(fillMessage(r)) }
+                }
+            }
+        }, 360)
+    }
+
+    private fun copyTotp(id: String) {
+        val decision = VaultLive.onTotp(liveRows(), id, System.currentTimeMillis() / 1000L)
+        ToolboxCrashLog.append(this, "INFO", "tap copy_totp id=$id action=${decision.action}")
+        when (decision.action) {
+            VaultLive.Action.MISSING -> toast("这条账号已删除或不存在")
+            VaultLive.Action.EMPTY -> toast("没有 2FA 密钥")
+            VaultLive.Action.COPY -> {
+                val ok = ToolboxController.copyText(this, decision.text)
+                toast(if (ok) "已复制 2FA 验证码" else "复制失败")
+            }
+        }
     }
 
     private fun copyAccount(id: String) {
@@ -1597,11 +2128,14 @@ class ToolboxOverlayService : Service() {
     }
 
     private fun fillMessage(r: String) = when (r) {
+        "filled_direct" -> "已直连填入"
         "filled" -> "已填入"
-        "copied" -> "无障碍未开启，已复制，请粘贴"
-        "copied_no_field" -> "未找到输入框，已复制"
+        "filled_totp" -> "已填入验证码"
+        "copied" -> if (VirtualEngine.available) "未连通分身输入框，已复制，请粘贴" else "无障碍未开启，已复制，请粘贴"
+        "copied_no_field" -> "未找到可填入的输入框，已复制，请粘贴"
         "copied_user" -> "已复制账号"
         "copied_pass" -> "已复制密码"
+        "copied_totp" -> "已复制 2FA 验证码"
         else -> "填入失败"
     }
 
@@ -1646,7 +2180,7 @@ class ToolboxOverlayService : Service() {
     private fun liveRows(entries: List<VaultStore.Entry> = vaultCache.get()): List<VaultLive.Row> {
         val out = ArrayList<VaultLive.Row>(entries.size)
         for (e in entries) {
-            out.add(VaultLive.Row(e.id, e.pkg, e.cloneUid, e.label, e.username, e.password, e.note))
+            out.add(VaultLive.Row(e.id, e.pkg, e.cloneUid, e.label, e.username, e.password, e.note, e.totp))
         }
         return out
     }
@@ -1684,6 +2218,7 @@ class ToolboxOverlayService : Service() {
             val label = appLabelSync(packageName)
             val icon = loadIcon(packageName)
             handler.post {
+                if (destroyed) return@post
                 if (pkg == packageName) {
                     resolvedLabel = label
                     resolvedIcon = icon
@@ -1692,7 +2227,7 @@ class ToolboxOverlayService : Service() {
                     }
                     try {
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                        nm.notify(NOTIFICATION_ID, notification())
+                        if (!destroyed) nm.notify(NOTIFICATION_ID, notification())
                     } catch (_: Throwable) {
                     }
                 }
@@ -1833,6 +2368,7 @@ class ToolboxOverlayService : Service() {
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         cancelIdleDim()
+                        try { edgeAnimator?.cancel() } catch (_: Throwable) {}
                         downX = e.rawX
                         downY = e.rawY
                         startX = if (expanded) bubbleX else params.x
@@ -1861,10 +2397,10 @@ class ToolboxOverlayService : Service() {
                                     card?.layoutParams = lpp
                                 }
                             } else {
-                                val (nx, ny) = clampOverlayPosition(
-                                    startX + dx, startY + dy, dp(48), dp(48),
-                                    screenWidth(), screenHeight(),
-                                )
+                                val bubbleSize = dp(48)
+                                val sw = screenWidth()
+                                val nx = (startX + dx).coerceIn(0, (sw - bubbleSize).coerceAtLeast(0))
+                                val ny = ToolboxEdgeDockPolicy.clampY(startY + dy, usableMinY(), usableMaxY(bubbleSize))
                                 params.x = nx
                                 params.y = ny
                                 try {
@@ -1875,22 +2411,99 @@ class ToolboxOverlayService : Service() {
                         }
                         return true
                     }
-                    MotionEvent.ACTION_UP -> {
-                        if (!dragging) onClick()
-                        else {
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (!dragging && e.actionMasked == MotionEvent.ACTION_UP) {
+                            onClick()
+                        } else if (dragging) {
                             if (expanded) {
-                                bubbleX = params.x
-                                bubbleY = params.y
-                                getSharedPreferences("toolbox", MODE_PRIVATE)
-                                    .edit().putInt("x", params.x).putInt("y", params.y).apply()
+                                saveToolboxPosition(bubbleX, bubbleY, dockSide)
                             } else {
-                                getSharedPreferences("toolbox", MODE_PRIVATE)
-                                    .edit().putInt("x", params.x).putInt("y", params.y).apply()
-                                bubbleX = params.x
-                                bubbleY = params.y
-                                snapToEdge(halfHide = false)
-                                scheduleIdleDim()
+                                val quick = ToolboxEdgeDockPolicy.shouldQuickDockOnRelease(
+                                    params.x,
+                                    screenWidth(),
+                                    dp(48),
+                                )
+                                snapToEdge(quickDockOnEdge = quick)
                             }
+                        } else if (!expanded) {
+                            scheduleIdleDim()
+                        }
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun dockDragListener(): View.OnTouchListener {
+        val slop = dp(6)
+        return object : View.OnTouchListener {
+            var downX = 0f
+            var downY = 0f
+            var startBubbleX = 0
+            var startBubbleY = 0
+            var dragging = false
+            var converted = false
+
+            override fun onTouch(v: View, e: MotionEvent): Boolean {
+                val params = lp ?: return false
+                val bubbleSize = dp(48)
+                val sw = screenWidth()
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        cancelIdleDim()
+                        try { edgeAnimator?.cancel() } catch (_: Throwable) {}
+                        downX = e.rawX
+                        downY = e.rawY
+                        startBubbleX = if (dockSide == ToolboxEdgeDockPolicy.Side.LEFT) 0 else (sw - bubbleSize).coerceAtLeast(0)
+                        startBubbleY = ToolboxEdgeDockPolicy.undockBubbleY(
+                            params.y,
+                            bubbleSize,
+                            dp(58),
+                            usableMinY(),
+                            usableMaxY(bubbleSize),
+                        )
+                        dragging = false
+                        converted = false
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (e.rawX - downX).toInt()
+                        val dy = (e.rawY - downY).toInt()
+                        if (!dragging && (kotlin.math.abs(dx) > slop || kotlin.math.abs(dy) > slop)) {
+                            dragging = true
+                        }
+                        if (dragging) {
+                            if (!converted) {
+                                converted = true
+                                docked = false
+                                dockTab?.visibility = View.GONE
+                                bubble?.visibility = View.VISIBLE
+                                bubble?.alpha = 1f
+                                runCatching { v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
+                            }
+                            params.x = (startBubbleX + dx).coerceIn(0, (sw - bubbleSize).coerceAtLeast(0))
+                            params.y = ToolboxEdgeDockPolicy.clampY(
+                                startBubbleY + dy,
+                                usableMinY(),
+                                usableMaxY(bubbleSize),
+                            )
+                            try {
+                                wm?.updateViewLayout(root, params)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (!dragging && e.actionMasked == MotionEvent.ACTION_UP) {
+                            runCatching { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+                            expand()
+                        } else if (converted) {
+                            val quick = ToolboxEdgeDockPolicy.shouldQuickDockOnRelease(params.x, sw, bubbleSize)
+                            snapToEdge(quickDockOnEdge = quick)
                         }
                         return true
                     }
@@ -1963,6 +2576,55 @@ class ToolboxOverlayService : Service() {
     private fun screenWidth(): Int = resources.displayMetrics.widthPixels
     private fun screenHeight(): Int = resources.displayMetrics.heightPixels
 
+    private fun safeTopInset(): Int {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                val insets = wm?.currentWindowMetrics?.windowInsets
+                if (insets != null) {
+                    return insets.getInsetsIgnoringVisibility(
+                        android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.displayCutout(),
+                    ).top.coerceAtLeast(dp(12))
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return dp(24)
+    }
+
+    private fun safeBottomInset(): Int {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                val insets = wm?.currentWindowMetrics?.windowInsets
+                if (insets != null) {
+                    return insets.getInsetsIgnoringVisibility(
+                        android.view.WindowInsets.Type.navigationBars() or android.view.WindowInsets.Type.displayCutout(),
+                    ).bottom.coerceAtLeast(dp(12))
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return dp(16)
+    }
+
+    private fun usableMinY(): Int = safeTopInset() + dp(4)
+    private fun usableMaxY(winH: Int): Int =
+        (screenHeight() - winH - safeBottomInset() - dp(4)).coerceAtLeast(usableMinY())
+
+    private fun dockTabDrawable(pal: Palette, side: ToolboxEdgeDockPolicy.Side): GradientDrawable {
+        val r = dp(13).toFloat()
+        val radii = if (side == ToolboxEdgeDockPolicy.Side.LEFT) {
+            floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+        } else {
+            floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+        }
+        return GradientDrawable().apply {
+            cornerRadii = radii
+            val base = pal.accent
+            setColor((base and 0x00FFFFFF) or (0xCC shl 24))
+            setStroke(dp(1).coerceAtLeast(1), if (pal.night) 0x55FFFFFF else 0x88FFFFFF.toInt())
+        }
+    }
+
     private fun circle(color: Int) = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
         setColor(color)
@@ -2031,11 +2693,6 @@ class ToolboxOverlayService : Service() {
         }
         private const val CHANNEL = "toolbox_overlay"
         private const val NOTIFICATION_ID = 1004
-        private const val GRACE_MS = 30_000L
-        /** HyperOS 上进程列表常空；启动后这段时间内即使看不到 :pN 也继续显示气泡。 */
-        private const val STICKY_MS = 15 * 60_000L
-        private const val HIDE_AFTER_MS = 20 * 60_000L
-        private const val STOP_AFTER_MS = 30 * 60_000L
         private const val TICK_MS = 1_500L
         /** 连续否定次数与最短窗口：避免 HyperOS IME 时 Settings.canDrawOverlays 瞬假。 */
         private const val DENY_STREAK_MIN = 3
@@ -2043,5 +2700,17 @@ class ToolboxOverlayService : Service() {
         /** 用户在设置里关闭工具箱时显式停服，不靠 tick 轮询。 */
         const val ACTION_USER_STOP = "com.parallelspace.parallel_space.action.TOOLBOX_USER_STOP"
         private const val VAULT_SCROLL = "vault-list"
+
+        @Volatile private var activeInstance: ToolboxOverlayService? = null
+
+        fun isRunning(): Boolean = activeInstance?.let { !it.destroyed } == true
+
+        fun notifyStateChanged(reason: String) {
+            activeInstance?.scheduleImmediateEval(reason)
+        }
+
+        fun notifyCloneActive(pkg: String, uid: String) {
+            activeInstance?.onCloneActiveFromBridge(pkg, uid)
+        }
     }
 }

@@ -35,6 +35,23 @@ public final class VaultLiveTest {
         check(VaultLive.onFill(list(b), "1").missing, "fill of deleted id does not return old secrets");
         check(VaultLive.onFill(list(b), "1").user.isEmpty() && VaultLive.onFill(list(b), "1").pass.isEmpty(), "deleted fill is blank");
 
+        // 1.3.47 TOTP 字段、动态生成与快照变更检测
+        VaultLive.Row t1 = new VaultLive.Row(
+                "t1", "com.example", "工作号", "主站", "bob", "pw", "", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        VaultLive.Row t1Updated = new VaultLive.Row(
+                "t1", "com.example", "工作号", "主站", "bob", "pw", "", "JBSWY3DPEHPK3PXP");
+        VaultLive.Row tNoTotp = new VaultLive.Row("t2", "com.example", "无2FA", "备用", "carol", "pw", "", "");
+
+        check(!VaultLive.sameSnapshot(list(t1), list(t1Updated)), "snapshot change triggers when totp changes");
+        VaultLive.Decision totpCopy = VaultLive.onTotp(list(t1), "t1", 59L);
+        check(totpCopy.action == VaultLive.Action.COPY && "287082".equals(totpCopy.text), "onTotp generates 6-digit RFC6238 code");
+        VaultLive.Decision fieldTotp = VaultLive.onField(list(t1), "t1", "totp");
+        check(fieldTotp.action == VaultLive.Action.COPY && fieldTotp.text.length() == 6, "onField totp generates live code");
+        check(VaultLive.onTotp(list(tNoTotp), "t2", 59L).action == VaultLive.Action.EMPTY, "empty totp returns EMPTY");
+        check(VaultLive.onTotp(list(tNoTotp), "missing", 59L).action == VaultLive.Action.MISSING, "missing id returns MISSING");
+        VaultLive.Fill totpFill = VaultLive.onFill(list(t1), "t1");
+        check(!totpFill.missing && "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".equals(totpFill.totp), "onFill exposes canonical totp");
+
         System.out.println("VaultLiveTest ok");
     }
 

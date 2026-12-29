@@ -16,11 +16,17 @@ class CloneApp {
     this.mockName = '北京天安门',
     this.mockLat = 39.908722,
     this.mockLng = 116.397499,
+    this.mockScope = 'clone',
     this.isPrivate = false,
     this.frozen = false,
     this.autoFreezeMin = 0,
     this.userAdded = false,
     this.deviceIdIsolated = false,
+    this.ephemeral = false,
+    this.autoBurnOnReturn = true,
+    this.pendingBurn = false,
+    this.armedForBurn = false,
+    this.groupTag,
     this.launchKey,
     int? lastActiveMs,
   }) : lastActiveMs = lastActiveMs ?? DateTime.now().millisecondsSinceEpoch;
@@ -78,6 +84,9 @@ class CloneApp {
   double mockLat;
   double mockLng;
 
+  /// `clone`（默认，仅此分身独立生效）| `global`（系统全局模拟位置）。
+  String mockScope;
+
   // 私密空间
   bool isPrivate;
 
@@ -94,6 +103,24 @@ class CloneApp {
 
   /// 用户把这一份设为默认时写入的标记。空表示没设过。数字 userId 会复用，不能当默认身份。
   String? launchKey;
+
+  /// 无痕临时沙盒标记（阅后即焚：独立标识/防截屏/护盾，返回宿主后可自动彻底焚毁）。
+  bool ephemeral;
+  bool autoBurnOnReturn;
+
+  /// 运行期状态：已通过启动路径打开，切至后台后 armedForBurn 置 true，返回时触发焚毁（持久化以防进程重启）。
+  bool pendingBurn;
+  bool armedForBurn;
+
+  /// 用户自定义分组标签（如「工作」「游戏」「小号」），为空表示未分组。
+  String? groupTag;
+
+  static String? normalizeGroupTag(String? raw) {
+    final trimmed = raw?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    if (trimmed.runes.length <= 12) return trimmed;
+    return String.fromCharCodes(trimmed.runes.take(12));
+  }
 
   /// 默认名：第一个分身为应用名，其余为「应用名 分身N」（N = userId + 1）。
   String get defaultName => userId <= 0 ? appName : '$appName 分身${userId + 1}';
@@ -117,12 +144,16 @@ class CloneApp {
         'mockName': mockName,
         'lat': mockLat,
         'lng': mockLng,
+        if (mockScope == 'global') 'mockScope': 'global',
         'priv': isPrivate,
         'frozen': frozen,
         'af': autoFreezeMin,
         'last': lastActiveMs,
         'ua': userAdded,
         if (deviceIdIsolated) 'iso': true,
+        if (ephemeral) 'eph': true,
+        if (!autoBurnOnReturn) 'burnRet': false,
+        'grp': ?normalizeGroupTag(groupTag),
         if (launchKey != null && isLaunchKey(launchKey!)) 'lk': launchKey,
       };
 
@@ -157,6 +188,7 @@ class CloneApp {
       mockName: v<String>('mockName') ?? '自定义位置',
       mockLat: validLoc ? lat : 39.908722,
       mockLng: validLoc ? lng : 116.397499,
+      mockScope: v<String>('mockScope') == 'global' ? 'global' : 'clone',
       isPrivate: v<bool>('priv') ?? false,
       frozen: v<bool>('frozen') ?? false,
       autoFreezeMin: (i('af') ?? 0).clamp(0, 24 * 60),
@@ -164,6 +196,9 @@ class CloneApp {
       // 缺省 ua：旧数据视为未标记；加载后由 CloneStore 再按预装名单清洗
       userAdded: v<bool>('ua') ?? false,
       deviceIdIsolated: v<bool>('iso') ?? false,
+      ephemeral: v<bool>('eph') ?? false,
+      autoBurnOnReturn: v<bool>('burnRet') ?? true,
+      groupTag: normalizeGroupTag(v<String>('grp')),
       launchKey: lk != null && isLaunchKey(lk) ? lk : null,
     );
   }

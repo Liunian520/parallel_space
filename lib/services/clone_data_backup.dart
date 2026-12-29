@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../config/app_version.dart';
 import '../models/clone_app.dart';
 import '../state/clone_store.dart';
+import '../widgets/glass.dart';
 import 'clone_actions.dart';
 import 'clone_data_codec.dart';
 import 'native_bridge.dart';
@@ -37,73 +38,15 @@ Future<void> exportCloneData(BuildContext context) async {
     showGlassSnack(context, '还没有可备份的分身');
     return;
   }
-  final warned = await showDialog<bool>(
+  final picked = await showModalBottomSheet<_ExportCloneDataResult>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('备份分身数据'),
-      content: const Text(
-        '备份文件会包含分身里的应用数据和登录状态，体积可能达到几百 MB。请妥善保存在本机，不要发给他人、不要上传到公开网盘。\n\n'
-        '密码本和 PIN 不会写入这份备份。导出前会先停掉正在运行的分身，以保证文件完整。',
-      ),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('继续')),
-      ],
-    ),
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (_) => _ExportCloneDataSheet(clones: store.clones),
   );
-  if (warned != true || !context.mounted) return;
-
-  final scope = await showDialog<String>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('要备份哪些分身？'),
-      content: const Text('可以只备份一个分身，也可以一次备份全部。恢复时再选择对应的备份文件。'),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-        TextButton(onPressed: () => Navigator.pop(ctx, 'one'), child: const Text('某个分身')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, 'all'), child: const Text('全部分身')),
-      ],
-    ),
-  );
-  if (scope == null || !context.mounted) return;
-
-  final List<CloneApp> targets;
-  if (scope == 'all') {
-    targets = List<CloneApp>.from(store.clones);
-  } else {
-    final picked = await showDialog<CloneApp>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('选择要备份的分身'),
-        children: [
-          for (final c in store.clones)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, c),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                child: Text('${c.customName}${c.userId > 0 ? '  ·  #${c.userId}' : ''}'),
-              ),
-            ),
-        ],
-      ),
-    );
-    if (picked == null || !context.mounted) return;
-    targets = [picked];
-  }
-
-  final dest = await showDialog<String>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('保存方式'),
-      content: const Text('「保存到文件」会打开系统文件选择器；也可以直接分享到网盘、电脑或即时通讯（请只发给自己）。'),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-        TextButton(onPressed: () => Navigator.pop(ctx, 'share'), child: const Text('分享')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, 'save'), child: const Text('保存到文件')),
-      ],
-    ),
-  );
-  if (dest == null || !context.mounted) return;
+  if (picked == null || !context.mounted) return;
+  final targets = picked.targets;
+  final dest = picked.dest;
 
   final name = _fileName(
     all: targets.length > 1,
@@ -161,6 +104,19 @@ Future<void> importCloneData(BuildContext context) async {
   if (path == null || !context.mounted) return;
   final preview = await NativeBridge.previewCloneData(path);
   if (!context.mounted) return;
+  await restoreCloneDataFromPreview(context, path: path, preview: preview);
+}
+
+Future<void> restoreCloneDataFromPreview(
+  BuildContext context, {
+  required String path,
+  required Map<String, dynamic> preview,
+}) async {
+  final store = context.read<CloneStore>();
+  if (!store.engineAvailable) {
+    showGlassSnack(context, '仅支持虚拟引擎分身。引擎未就绪时无法恢复应用数据。');
+    return;
+  }
   final code = preview['r']?.toString() ?? 'error';
   if (code == 'need_upgrade') {
     showGlassSnack(context, preview['detail']?.toString() ?? '备份来自更新版本，请先升级 Alter Ego');
@@ -278,17 +234,44 @@ Future<void> importCloneData(BuildContext context) async {
         action: action,
       );
     }
+    final cloneLocs = await NativeBridge.listCloneLocations();
+    if (!context.mounted) return;
+    for (final e in items) {
+      if (e is! Map || e['r'] != 'ok') continue;
+      final pkg = e['packageName'] is String ? e['packageName'] as String : '';
+      if (pkg.isEmpty) continue;
+      final userId = (e['targetUserId'] as num?)?.toInt() ?? 0;
+      final uid = CloneApp.uidFor(pkg, userId);
+      final rec = cloneLocs['$pkg#$userId'];
+      final enabled = rec?['enabled'] == true;
+      store.setCloneMocking(uid, enabled);
+      final restoredClone = store.byId(uid);
+      if (restoredClone != null && rec != null) {
+        final lat = rec['lat'];
+        final lng = rec['lng'];
+        store.update(restoredClone, (c) {
+          c.mockEnabled = enabled;
+          if (lat is num && lng is num) {
+            c.mockLat = lat.toDouble();
+            c.mockLng = lng.toDouble();
+          }
+        });
+      }
+    }
   }
   final okN = (restored['ok'] as num?)?.toInt() ?? 0;
   final failN = (restored['fail'] as num?)?.toInt() ?? 0;
   final detail = restored['detail']?.toString();
   final identityNote = _identityWarn(items);
+  final firstErr = _firstFail(items);
   showGlassSnack(context, switch (code2) {
     'ok' => '已恢复 $okN 个分身，可在主屏打开。第一次启动可能稍慢。${identityNote.isEmpty ? '' : ' $identityNote'}',
-    'partial' => '恢复了 $okN 个分身，$failN 个失败。${_firstFail(items)}${identityNote.isEmpty ? '' : ' $identityNote'}',
+    'partial' => '恢复了 $okN 个分身，$failN 个失败。$firstErr${identityNote.isEmpty ? '' : ' $identityNote'}',
     'no_apk' => detail ?? '备份里没有安装包，本机也没有该应用，无法恢复',
     'engine_unavailable' => '仅支持虚拟引擎分身，当前引擎不可用',
-    _ => detail ?? '恢复失败',
+    _ => (detail != null && detail.isNotEmpty)
+        ? detail
+        : (firstErr.isEmpty ? '恢复失败' : '恢复失败：$firstErr'),
   });
 }
 
@@ -323,11 +306,15 @@ String _packError(String r, String? detail) => switch (r) {
     };
 
 Future<T?> _runWithProgress<T>(BuildContext context, String title, Future<T> Function() job) async {
+  final nav = Navigator.of(context, rootNavigator: true);
   final progress = ValueNotifier<Map<String, dynamic>>({'message': title, 'current': 0, 'total': 0});
-  final sub = NativeBridge.cloneDataProgress().listen((e) {
-    progress.value = e;
-  });
-  showDialog<void>(
+  final sub = NativeBridge.cloneDataProgress().listen(
+    (e) {
+      progress.value = e;
+    },
+    onError: (_) {},
+  );
+  final dialogFuture = showDialog<void>(
     context: context,
     barrierDismissible: false,
     builder: (ctx) => PopScope(
@@ -358,6 +345,7 @@ Future<T?> _runWithProgress<T>(BuildContext context, String title, Future<T> Fun
       ),
     ),
   );
+  unawaited(dialogFuture.whenComplete(progress.dispose));
   try {
     return await job();
   } catch (e) {
@@ -365,10 +353,131 @@ Future<T?> _runWithProgress<T>(BuildContext context, String title, Future<T> Fun
     return null;
   } finally {
     await sub.cancel();
-    progress.dispose();
-    if (context.mounted) {
-      final nav = Navigator.of(context, rootNavigator: true);
-      if (nav.canPop()) nav.pop();
-    }
+    if (nav.mounted && nav.canPop()) nav.pop();
+  }
+}
+
+class _ExportCloneDataResult {
+  const _ExportCloneDataResult(this.targets, this.dest);
+
+  final List<CloneApp> targets;
+  final String dest;
+}
+
+class _ExportCloneDataSheet extends StatefulWidget {
+  const _ExportCloneDataSheet({required this.clones});
+
+  final List<CloneApp> clones;
+
+  @override
+  State<_ExportCloneDataSheet> createState() => _ExportCloneDataSheetState();
+}
+
+class _ExportCloneDataSheetState extends State<_ExportCloneDataSheet> {
+  bool _all = true;
+  late CloneApp _selected = widget.clones.first;
+
+  List<CloneApp> get _resolvedTargets =>
+      (widget.clones.length <= 1 || !_all) ? [_selected] : List<CloneApp>.from(widget.clones);
+
+  @override
+  Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final multi = widget.clones.length > 1;
+    return GlassSheet(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Center(
+            child: Container(
+              width: 40,
+              height: 4,
+              margin: const EdgeInsets.only(bottom: 14),
+              decoration: BoxDecoration(color: s.outlineVariant, borderRadius: BorderRadius.circular(2)),
+            ),
+          ),
+          Text('备份分身数据', style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
+          const SizedBox(height: 6),
+          Text(
+            '包含分身数据与登录状态（不含密码本和 PIN），请妥善保管',
+            style: tt.bodySmall?.copyWith(color: s.onSurfaceVariant, height: 1.4),
+          ),
+          const SizedBox(height: 14),
+          if (!multi)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: s.surfaceContainerHighest.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Text(
+                '将备份：${widget.clones.first.customName}',
+                style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+            )
+          else ...[
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              ChoiceChip(
+                label: Text('全部分身（${widget.clones.length} 个）'),
+                selected: _all,
+                onSelected: (_) => setState(() => _all = true),
+              ),
+              ChoiceChip(
+                label: const Text('仅备份单个'),
+                selected: !_all,
+                onSelected: (_) => setState(() => _all = false),
+              ),
+            ]),
+            if (!_all) ...[
+              const SizedBox(height: 10),
+              DropdownButtonFormField<String>(
+                isExpanded: true,
+                initialValue: _selected.uid,
+                decoration: const InputDecoration(
+                  labelText: '选择分身',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+                items: [
+                  for (final c in widget.clones)
+                    DropdownMenuItem(
+                      value: c.uid,
+                      child: Text(
+                        '${c.customName}${c.userId > 0 ? ' · #${c.userId + 1}' : ''}',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: (uid) {
+                  if (uid == null) return;
+                  final hit = widget.clones.where((c) => c.uid == uid).firstOrNull;
+                  if (hit != null) setState(() => _selected = hit);
+                },
+              ),
+            ],
+          ],
+          const SizedBox(height: 18),
+          Row(children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () => Navigator.pop(context, _ExportCloneDataResult(_resolvedTargets, 'share')),
+                icon: const Icon(Icons.share_rounded, size: 18),
+                label: const FittedBox(fit: BoxFit.scaleDown, child: Text('分享')),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: () => Navigator.pop(context, _ExportCloneDataResult(_resolvedTargets, 'save')),
+                icon: const Icon(Icons.save_alt_rounded, size: 18),
+                label: const FittedBox(fit: BoxFit.scaleDown, child: Text('保存到文件')),
+              ),
+            ),
+          ]),
+        ],
+      ),
+    );
   }
 }

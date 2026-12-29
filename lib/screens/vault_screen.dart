@@ -8,6 +8,7 @@ import '../models/clone_app.dart';
 import '../services/clone_actions.dart';
 import '../services/a11y_jump.dart';
 import '../services/native_bridge.dart';
+import '../services/totp.dart';
 import '../services/vault_group.dart';
 import '../state/clone_store.dart';
 import '../widgets/app_icon.dart';
@@ -31,6 +32,10 @@ class VaultScreen extends StatefulWidget {
 
 class _VaultScreenState extends State<VaultScreen> {
   var _loading = true;
+  var _encrypted = false;
+  var _locked = false;
+  var _deviceSecure = true;
+  var _secBusy = false;
   String? _error;
   List<VaultEntry> _entries = const [];
   String _currentPkg = '';
@@ -39,6 +44,8 @@ class _VaultScreenState extends State<VaultScreen> {
   String _labelKey = '';
   Map<String, String> _asyncLabels = const {};
   final _search = TextEditingController();
+  Timer? _totpTimer;
+  int _totpEpochSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
   @override
   void initState() {
@@ -48,20 +55,36 @@ class _VaultScreenState extends State<VaultScreen> {
 
   @override
   void dispose() {
+    _totpTimer?.cancel();
     _search.dispose();
     super.dispose();
   }
 
+  void _syncTotpTimer() {
+    final hasTotp = _entries.any((e) => e.totp.isNotEmpty);
+    if (!hasTotp) {
+      _totpTimer?.cancel();
+      _totpTimer = null;
+      return;
+    }
+    _totpEpochSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    _totpTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() => _totpEpochSec = DateTime.now().millisecondsSinceEpoch ~/ 1000);
+    });
+  }
+
   Future<void> _boot() async {
-    _currentPkg = widget.initialPackage.isNotEmpty
-        ? widget.initialPackage
-        : ((await NativeBridge.toolboxCurrentUid()) ?? '').isNotEmpty
-            ? (await NativeBridge.toolboxCurrentUid())!
-            : (await NativeBridge.toolboxCurrentPackage() ?? '');
+    if (widget.initialPackage.isNotEmpty) {
+      _currentPkg = widget.initialPackage;
+    } else {
+      final uid = await NativeBridge.toolboxCurrentUid() ?? '';
+      _currentPkg = uid.isNotEmpty ? uid : (await NativeBridge.toolboxCurrentPackage() ?? '');
+    }
     if (!mounted) return;
     await _reload();
     if (!mounted) return;
-    if (widget.openEditor) {
+    if (widget.openEditor && !_locked) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _edit();
       });
@@ -70,21 +93,82 @@ class _VaultScreenState extends State<VaultScreen> {
 
   Future<void> _reload() async {
     setState(() => _loading = true);
-    final raw = await NativeBridge.vaultList();
+    final results = await Future.wait<dynamic>([
+      NativeBridge.vaultList(),
+      NativeBridge.vaultSecurityStatus(),
+    ]);
     if (!mounted) return;
+    final raw = results[0] as Map?;
+    final sec = results[1] as Map<String, dynamic>;
     final list = raw?['entries'];
+    final locked = raw?['locked'] == true || sec['locked'] == true;
+    final encrypted = raw?['encrypted'] == true || sec['encrypted'] == true;
     setState(() {
       _loading = false;
+      _locked = locked;
+      _encrypted = encrypted;
+      _deviceSecure = sec['deviceSecure'] != false;
       _error = raw?['error'] is String ? raw!['error'] as String : null;
       _entries = [
-        if (list is List) ...list.map(VaultEntry.fromMap).nonNulls,
+        if (!locked && list is List) ...list.map(VaultEntry.fromMap).nonNulls,
       ];
     });
+    _syncTotpTimer();
+    if (locked) return;
     final pkgs = _entries.map((e) => e.packageName).where((p) => p.isNotEmpty).toSet().toList()..sort();
     final key = pkgs.join('\n');
     if (key != _labelKey) {
       _labelKey = key;
       unawaited(_resolveLabels(pkgs));
+    }
+  }
+
+  Future<void> _unlockVault() async {
+    if (_secBusy) return;
+    setState(() => _secBusy = true);
+    final code = await NativeBridge.vaultUnlock();
+    if (!mounted) return;
+    setState(() => _secBusy = false);
+    if (code == 'ok') {
+      await _reload();
+    } else if (code == 'unavailable') {
+      showGlassSnack(context, '请先在系统设置开启指纹或锁屏密码');
+    } else if (code != 'cancelled') {
+      showGlassSnack(context, '解锁失败：$code');
+    }
+  }
+
+  Future<void> _toggleEncryption() async {
+    final target = !_encrypted;
+    if (target && !_deviceSecure) {
+      showGlassSnack(context, '开启硬件加密前，请先在手机设置锁屏密码或指纹');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(target ? '开启密码本硬件加密？' : '关闭密码本硬件加密？'),
+        content: Text(
+          target
+              ? '开启后密码本将改用 Android Keystore 硬件密钥（AES-256-GCM）存储，读写或悬浮填入需先验证指纹/设备锁屏。'
+              : '关闭后将验证一次身份，并恢复为标准本机文件存储（工具箱可随时零等待读取）。',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(target ? '开启加密' : '关闭加密')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _secBusy = true);
+    final res = await NativeBridge.vaultSetEncrypted(target);
+    if (!mounted) return;
+    setState(() => _secBusy = false);
+    if (res['r'] == 'ok') {
+      showGlassSnack(context, target ? '已开启 Android Keystore 硬件加密' : '已切换为免锁存储');
+      await _reload();
+    } else {
+      showGlassSnack(context, '切换失败：${res['r']}');
     }
   }
 
@@ -114,7 +198,7 @@ class _VaultScreenState extends State<VaultScreen> {
             (widget.initialPackage.isNotEmpty ? widget.initialPackage : _currentPkg),
       ),
     );
-    if (saved == true) await _reload();
+    if (saved == true && mounted) await _reload();
   }
 
   Future<void> _delete(VaultEntry e) async {
@@ -145,7 +229,12 @@ class _VaultScreenState extends State<VaultScreen> {
     showGlassSnack(context, switch (r) {
       'copied_user' => '已复制账号',
       'copied_pass' => '已复制密码',
-      'empty' => which == 'user' ? '没有账号可复制' : '没有密码可复制',
+      'copied_totp' => '已复制 2FA 验证码',
+      'empty' => switch (which) {
+          'user' => '没有账号可复制',
+          'totp' => '没有 2FA 密钥',
+          _ => '没有密码可复制',
+        },
       _ => '复制失败',
     });
   }
@@ -190,11 +279,20 @@ class _VaultScreenState extends State<VaultScreen> {
                 padding: const EdgeInsets.fromLTRB(8, 4, 16, 0),
                 child: Row(children: [
                   IconButton(onPressed: () => Navigator.pop(context), icon: const Icon(Icons.arrow_back_rounded)),
-                  Expanded(child: Text('密码本', style: tt.headlineMedium)),
+                  Expanded(child: Text('密码本', style: tt.headlineMedium, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  IconButton(
+                    tooltip: _encrypted ? '硬件加密已开启（点按管理）' : '开启硬件加密锁',
+                    onPressed: _secBusy ? null : _toggleEncryption,
+                    icon: Icon(
+                      _encrypted ? Icons.enhanced_encryption_rounded : Icons.no_encryption_gmailerrorred_rounded,
+                      color: _encrypted ? s.primary : s.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
                   FilledButton.tonalIcon(
-                    onPressed: () => _edit(),
-                    icon: const Icon(Icons.add_rounded),
-                    label: const Text('添加'),
+                    onPressed: _secBusy ? null : (_locked ? _unlockVault : () => _edit()),
+                    icon: Icon(_locked ? Icons.lock_open_rounded : Icons.add_rounded),
+                    label: Text(_locked ? '解锁' : '添加'),
                   ),
                 ]),
               ),
@@ -237,7 +335,33 @@ class _VaultScreenState extends State<VaultScreen> {
               Expanded(
                 child: _loading
                     ? const Center(child: CircularProgressIndicator())
-                    : RefreshIndicator(
+                    : _locked
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Glass(
+                                padding: const EdgeInsets.all(20),
+                                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                                  Icon(Icons.lock_rounded, size: 46, color: s.primary),
+                                  const SizedBox(height: 12),
+                                  Text('密码本已硬件加密锁定', style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    '账号数据使用 Android Keystore AES-256-GCM 密文存储，请先验证指纹或设备锁屏解锁。',
+                                    textAlign: TextAlign.center,
+                                    style: tt.bodySmall?.copyWith(color: s.onSurfaceVariant),
+                                  ),
+                                  const SizedBox(height: 16),
+                                  FilledButton.icon(
+                                    onPressed: _secBusy ? null : _unlockVault,
+                                    icon: const Icon(Icons.fingerprint_rounded),
+                                    label: const Text('解锁密码本'),
+                                  ),
+                                ]),
+                              ),
+                            ),
+                          )
+                        : RefreshIndicator(
                         onRefresh: _reload,
                         child: ListView(
                           physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
@@ -303,10 +427,12 @@ class _VaultScreenState extends State<VaultScreen> {
                                       for (final e in g.entries)
                                         _EntryTile(
                                           entry: e,
+                                          epochSeconds: _totpEpochSec,
                                           onEdit: () => _edit(existing: e),
                                           onDelete: () => _delete(e),
                                           onCopyUser: () => _copy(e, 'user'),
                                           onCopyPass: () => _copy(e, 'pass'),
+                                          onCopyTotp: () => _copy(e, 'totp'),
                                         ),
                                     ],
                                   ),
@@ -327,17 +453,21 @@ class _VaultScreenState extends State<VaultScreen> {
 class _EntryTile extends StatefulWidget {
   const _EntryTile({
     required this.entry,
+    required this.epochSeconds,
     required this.onEdit,
     required this.onDelete,
     required this.onCopyUser,
     required this.onCopyPass,
+    required this.onCopyTotp,
   });
 
   final VaultEntry entry;
+  final int epochSeconds;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
   final VoidCallback onCopyUser;
   final VoidCallback onCopyPass;
+  final VoidCallback onCopyTotp;
 
   @override
   State<_EntryTile> createState() => _EntryTileState();
@@ -355,6 +485,7 @@ class _EntryTileState extends State<_EntryTile> {
         : _showPass
             ? e.password
             : '•' * e.password.length.clamp(6, 12);
+    final totpCode = e.totp.isEmpty ? null : TotpEngine.generateAtEpochSeconds(e.totp, widget.epochSeconds);
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       title: Text(e.label, style: const TextStyle(fontWeight: FontWeight.w700)),
@@ -370,6 +501,44 @@ class _EntryTileState extends State<_EntryTile> {
               child: Text(_showPass ? '隐藏' : '显示'),
             ),
           ]),
+          if (totpCode != null) ...[
+            const SizedBox(height: 2),
+            Row(children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: s.primaryContainer.withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  TotpEngine.formatCode(totpCode.code),
+                  style: TextStyle(
+                    color: s.onPrimaryContainer,
+                    fontWeight: FontWeight.w800,
+                    fontFamily: 'monospace',
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '2FA · ${totpCode.remainingSeconds}s',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: totpCode.remainingSeconds <= 5 ? s.error : s.onSurfaceVariant,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: widget.onCopyTotp,
+                child: const Text('复制验证码'),
+              ),
+            ]),
+          ],
           if (e.note.isNotEmpty)
             Text(e.note, style: TextStyle(color: s.onSurfaceVariant, fontSize: 12)),
         ],
@@ -382,17 +551,20 @@ class _EntryTileState extends State<_EntryTile> {
               widget.onCopyUser();
             case 'copy_pass':
               widget.onCopyPass();
+            case 'copy_totp':
+              widget.onCopyTotp();
             case 'edit':
               widget.onEdit();
             case 'delete':
               widget.onDelete();
           }
         },
-        itemBuilder: (_) => const [
-          PopupMenuItem(value: 'copy_user', child: Text('复制账号')),
-          PopupMenuItem(value: 'copy_pass', child: Text('复制密码')),
-          PopupMenuItem(value: 'edit', child: Text('编辑')),
-          PopupMenuItem(value: 'delete', child: Text('删除')),
+        itemBuilder: (_) => [
+          const PopupMenuItem(value: 'copy_user', child: Text('复制账号')),
+          const PopupMenuItem(value: 'copy_pass', child: Text('复制密码')),
+          if (e.totp.isNotEmpty) const PopupMenuItem(value: 'copy_totp', child: Text('复制 2FA 验证码')),
+          const PopupMenuItem(value: 'edit', child: Text('编辑')),
+          const PopupMenuItem(value: 'delete', child: Text('删除')),
         ],
       ),
     );
@@ -413,6 +585,7 @@ class _VaultEditorSheetState extends State<_VaultEditorSheet> {
   late final _label = TextEditingController(text: widget.existing?.label ?? '');
   late final _user = TextEditingController(text: widget.existing?.username ?? '');
   late final _pass = TextEditingController(text: widget.existing?.password ?? '');
+  late final _totp = TextEditingController(text: widget.existing?.totp ?? '');
   late final _note = TextEditingController(text: widget.existing?.note ?? '');
   // initialPackage 可能是包名，也可能是实例 id（w:包名#N）
   late String _pkg = widget.existing?.packageName ??
@@ -424,22 +597,32 @@ class _VaultEditorSheetState extends State<_VaultEditorSheet> {
           : (_pkg.isEmpty ? '' : CloneApp.uidFor(_pkg));
   var _obscure = true;
   var _busy = false;
+  String? _sheetError;
 
   @override
   void dispose() {
     _label.dispose();
     _user.dispose();
     _pass.dispose();
+    _totp.dispose();
     _note.dispose();
     super.dispose();
   }
 
   Future<void> _save() async {
     if (_pkg.trim().isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请选择所属分身')));
+      setState(() => _sheetError = '请选择所属分身');
       return;
     }
-    setState(() => _busy = true);
+    final rawTotp = _totp.text.trim();
+    if (rawTotp.isNotEmpty && TotpEngine.canonicalize(rawTotp) == null) {
+      setState(() => _sheetError = '2FA 密钥格式不正确（支持 Base32 密钥或 otpauth:// 链接）');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _sheetError = null;
+    });
     final r = await NativeBridge.vaultUpsert({
       'id': widget.existing?.id ?? '',
       'pkg': _pkg.trim(),
@@ -447,6 +630,7 @@ class _VaultEditorSheetState extends State<_VaultEditorSheet> {
       'label': _label.text.trim(),
       'user': _user.text.trim(),
       'pass': _pass.text,
+      'totp': rawTotp,
       'note': _note.text.trim(),
     });
     if (!mounted) return;
@@ -454,29 +638,33 @@ class _VaultEditorSheetState extends State<_VaultEditorSheet> {
       Navigator.pop(context, true);
       return;
     }
-    setState(() => _busy = false);
     final msg = switch (r) {
       null => '保存失败',
       _ => r == 'error' ? '保存失败' : r,
     };
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    setState(() {
+      _busy = false;
+      _sheetError = msg;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final s = Theme.of(context).colorScheme;
     final clones = context.watch<CloneStore>().clones;
-    final bottom = MediaQuery.viewInsetsOf(context).bottom;
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottom),
-      child: Glass(
-        radius: 28,
-        padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+    return GlassSheet(
+      scrollable: false,
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Flexible(
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
               Center(
                 child: Container(
                   width: 40,
@@ -573,35 +761,84 @@ class _VaultEditorSheetState extends State<_VaultEditorSheet> {
               ),
               const SizedBox(height: 12),
               TextField(
+                controller: _totp,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(
+                  labelText: '2FA 动态码密钥（可选）',
+                  hintText: '粘贴 Base32 密钥或 otpauth:// 链接',
+                  prefixIcon: Icon(Icons.verified_user_outlined),
+                  border: OutlineInputBorder(),
+                ),
+                textInputAction: TextInputAction.next,
+              ),
+              if (_totp.text.trim().isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Builder(builder: (_) {
+                  final preview = TotpEngine.generate(_totp.text.trim());
+                  if (preview == null) {
+                    return Text(
+                      '密钥格式无效：请输入 Base32（A–Z、2–7）或 otpauth://totp/... 链接',
+                      style: TextStyle(color: s.error, fontSize: 12),
+                    );
+                  }
+                  return Text(
+                    '预览动态码：${TotpEngine.formatCode(preview.code)}（剩余 ${preview.remainingSeconds}s）',
+                    style: TextStyle(color: s.primary, fontSize: 12, fontWeight: FontWeight.w600),
+                  );
+                }),
+              ],
+              const SizedBox(height: 12),
+              TextField(
                 controller: _note,
                 decoration: const InputDecoration(
                   labelText: '备注（可选）',
                   prefixIcon: Icon(Icons.notes_rounded),
                   border: OutlineInputBorder(),
                 ),
+                minLines: 1,
                 maxLines: 2,
               ),
-              const SizedBox(height: 20),
-              Row(children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: _busy ? null : () => Navigator.pop(context, false),
-                    child: const Text('取消'),
+                  ],
+                ),
+              ),
+            ),
+            if (_sheetError != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.errorContainer,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  _sheetError!,
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onErrorContainer,
+                    fontSize: 13,
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton(
-                    onPressed: _busy ? null : _save,
-                    child: _busy
-                        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Text('保存'),
-                  ),
-                ),
-              ]),
+              ),
             ],
-          ),
-        ),
+            const SizedBox(height: 16),
+            Row(children: [
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: _busy ? null : () => Navigator.pop(context, false),
+                  child: const Text('取消'),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: FilledButton(
+                  onPressed: _busy ? null : _save,
+                  child: _busy
+                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Text('保存'),
+                ),
+              ),
+            ]),
+        ],
       ),
     );
   }

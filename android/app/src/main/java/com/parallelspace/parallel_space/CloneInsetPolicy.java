@@ -105,6 +105,33 @@ public final class CloneInsetPolicy {
         return padding.left != 0 || padding.top != 0 || padding.right != 0 || padding.bottom != 0;
     }
 
+    public static final class GuestLayoutHints {
+        public final int guestTargetSdk;
+        public final boolean layoutFullscreen;
+        public final boolean layoutHideNavigation;
+        public final boolean translucentStatus;
+        public final boolean translucentNavigation;
+        public final boolean shortEdgesCutout;
+        public final boolean childFitsSystemWindows;
+
+        public GuestLayoutHints(
+                int guestTargetSdk,
+                boolean layoutFullscreen,
+                boolean layoutHideNavigation,
+                boolean translucentStatus,
+                boolean translucentNavigation,
+                boolean shortEdgesCutout,
+                boolean childFitsSystemWindows) {
+            this.guestTargetSdk = guestTargetSdk;
+            this.layoutFullscreen = layoutFullscreen;
+            this.layoutHideNavigation = layoutHideNavigation;
+            this.translucentStatus = translucentStatus;
+            this.translucentNavigation = translucentNavigation;
+            this.shortEdgesCutout = shortEdgesCutout;
+            this.childFitsSystemWindows = childFitsSystemWindows;
+        }
+    }
+
     public static Padding padding(Bars bars) {
         int top = bars.statusVisible ? Math.max(nonNeg(bars.statusTop), nonNeg(bars.cutoutTop)) : 0;
         int bottom = bars.navVisible ? Math.max(nonNeg(bars.navBottom), nonNeg(bars.cutoutBottom)) : 0;
@@ -112,6 +139,70 @@ public final class CloneInsetPolicy {
         int left = anyBar ? Math.max(nonNeg(bars.systemLeft), nonNeg(bars.cutoutLeft)) : 0;
         int right = anyBar ? Math.max(nonNeg(bars.systemRight), nonNeg(bars.cutoutRight)) : 0;
         return new Padding(left, top, right, bottom);
+    }
+
+    /**
+     * Computes manual padding while respecting guest activities that already opt into
+     * edge-to-edge, translucent bars, cutout shortEdges, fitsSystemWindows, or targetSdk >= 35.
+     */
+    public static Padding paddingForGuest(Bars bars, GuestLayoutHints hints) {
+        if (hints == null) {
+            return padding(bars);
+        }
+        if (hints.guestTargetSdk >= 35 || hints.childFitsSystemWindows) {
+            return new Padding(0, 0, 0, 0);
+        }
+        boolean guestHandlesTop = hints.layoutFullscreen || hints.translucentStatus || hints.shortEdgesCutout;
+        boolean guestHandlesBottom = hints.layoutHideNavigation || hints.translucentNavigation;
+        int top = (bars.statusVisible && !guestHandlesTop)
+                ? Math.max(nonNeg(bars.statusTop), nonNeg(bars.cutoutTop))
+                : 0;
+        int bottom = (bars.navVisible && !guestHandlesBottom)
+                ? Math.max(nonNeg(bars.navBottom), nonNeg(bars.cutoutBottom))
+                : 0;
+        boolean padSides = top > 0 || bottom > 0;
+        int left = padSides ? Math.max(nonNeg(bars.systemLeft), nonNeg(bars.cutoutLeft)) : 0;
+        int right = padSides ? Math.max(nonNeg(bars.systemRight), nonNeg(bars.cutoutRight)) : 0;
+        return new Padding(left, top, right, bottom);
+    }
+
+    /**
+     * 弹窗 / 对话框风格的客户 Activity（floating 主题或非全屏宽高）：
+     * 不对其 content 加状态栏/导航栏内边距，避免破坏弹窗布局或将遮罩撑出白屏。
+     */
+    public static boolean isPopupOrFloatingActivity(boolean windowIsFloating, int attrWidth, int attrHeight) {
+        if (windowIsFloating) return true;
+        return (attrWidth != -1 && attrWidth != 0) || (attrHeight != -1 && attrHeight != 0);
+    }
+
+    /**
+     * 客户主题声明了 floating 或 translucent 时，需要把底层 ProxyActivity 窗口显式转为半透明，
+     * 防止在 Bcore 选错宿主代理时直接盖出一整块不透明白底。
+     */
+    public static boolean shouldConvertActivityToTranslucent(boolean windowIsFloating, boolean windowIsTranslucent) {
+        return windowIsFloating || windowIsTranslucent;
+    }
+
+    /**
+     * 对悬浮弹窗或全屏半透明 Activity 跳过手动 systemBar padding 注入，
+     * 避免状态改变/重排时挤坏遮罩层或引发内容区域白屏闪烁。
+     */
+    public static boolean shouldSkipManualInsets(
+            boolean windowIsFloating,
+            boolean windowIsTranslucent,
+            int attrWidth,
+            int attrHeight) {
+        return windowIsTranslucent || isPopupOrFloatingActivity(windowIsFloating, attrWidth, attrHeight);
+    }
+
+    /**
+     * 仅在 Activity created 阶段执行一次半透明转换，避免 onResume 反复切换破坏底层 Surface。
+     */
+    public static boolean shouldApplyTranslucentAtLifecycle(
+            boolean isCreatedPhase,
+            boolean windowIsFloating,
+            boolean windowIsTranslucent) {
+        return isCreatedPhase && shouldConvertActivityToTranslucent(windowIsFloating, windowIsTranslucent);
     }
 
     private static int nonNeg(int v) {

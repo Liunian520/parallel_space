@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -9,6 +10,7 @@ import '../state/settings_store.dart';
 import '../widgets/blob_background.dart';
 import '../widgets/section_tile.dart';
 import 'compat_screen.dart';
+import 'shizuku_clone_screen.dart';
 import 'vault_screen.dart';
 
 String _openMessage(String raw) {
@@ -52,6 +54,12 @@ Future<void> applyToolboxEnabled(BuildContext context, bool on) async {
     ),
   );
   if (go == true && context.mounted) await openPermissionPage(context, 'overlay');
+}
+
+/// 设置悬浮工具箱是否仅在分身应用内显示，并立即同步到原生服务。
+Future<void> applyToolboxOnlyInClone(BuildContext context, bool onlyInClone) async {
+  context.read<SettingsStore>().set((s) => s.toolboxOnlyInClone = onlyInClone);
+  await NativeBridge.setToolboxOnlyInClone(onlyInClone);
 }
 
 /// 一次性引导开启无障碍服务。
@@ -137,6 +145,7 @@ class _ToolboxScreenState extends State<ToolboxScreen> with WidgetsBindingObserv
     await _refreshPerms();
     if (!mounted) return;
     final settings = context.read<SettingsStore>();
+    await NativeBridge.setToolboxOnlyInClone(settings.toolboxOnlyInClone);
     if (settings.toolboxOverlay && _overlay == true) {
       await NativeBridge.setToolboxEnabled(true);
     }
@@ -159,7 +168,7 @@ class _ToolboxScreenState extends State<ToolboxScreen> with WidgetsBindingObserv
               ]),
               const Padding(
                 padding: EdgeInsets.fromLTRB(4, 8, 4, 0),
-                child: Text('分身应用在前台时，屏幕上会出现一个可拖动、可收起的小窗。毛玻璃风格，点窗外不挡操作。可打开密码本进行一键填入和复制；添加账号请到 App 密码本页。'),
+                child: Text('分身应用在前台时，屏幕上会出现一个可拖动、可收起的小窗，闲置或收起后会自动吸附并贴边收纳到屏幕侧边，点侧边把手或拖出即可展开。可打开密码本进行一键填入和复制；添加账号请到 App 密码本页。'),
               ),
               SectionCard(title: '悬浮小窗', children: [
                 GlassTile(
@@ -189,10 +198,10 @@ class _ToolboxScreenState extends State<ToolboxScreen> with WidgetsBindingObserv
                   icon: Icons.accessibility_new_rounded,
                   title: '无障碍填入',
                   subtitle: _a11y == true
-                      ? '● 已开启，可一键写入登录框'
+                      ? '● 已开启，可作为特殊页面或工作资料的一键填入兜底'
                       : _a11yRestricted
-                          ? '● 未开启：需先在应用详情里「允许受限制的设置」，点此按步骤引导'
-                          : '● 未开启：点此直达「Alter Ego」无障碍开关；未开时填入改为复制',
+                          ? '● 未开启（虚拟分身已支持免无障碍直填）：如需兜底，需先「允许受限制的设置」'
+                          : '● 未开启（虚拟分身已支持免无障碍直填）：可选开启用于特殊页面或工作资料兜底',
                   trailing: Container(
                     width: 10,
                     height: 10,
@@ -205,6 +214,42 @@ class _ToolboxScreenState extends State<ToolboxScreen> with WidgetsBindingObserv
                     await openAccessibilitySmart(context);
                     await _refreshPerms();
                   },
+                ),
+              ]),
+              SectionCard(title: '工具箱显示范围', children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<bool>(
+                      showSelectedIcon: false,
+                      style: const ButtonStyle(visualDensity: VisualDensity.compact),
+                      segments: const [
+                        ButtonSegment<bool>(
+                          value: true,
+                          label: FittedBox(fit: BoxFit.scaleDown, child: Text('仅分身内显示')),
+                        ),
+                        ButtonSegment<bool>(
+                          value: false,
+                          label: FittedBox(fit: BoxFit.scaleDown, child: Text('切出后仍保留')),
+                        ),
+                      ],
+                      selected: {st.toolboxOnlyInClone},
+                      onSelectionChanged: (sel) => applyToolboxOnlyInClone(context, sel.first),
+                    ),
+                  ),
+                ),
+                GlassTile(
+                  icon: Icons.visibility_outlined,
+                  title: '仅在分身应用内显示',
+                  subtitle: st.toolboxOnlyInClone
+                      ? '离开分身应用后自动隐藏悬浮窗，回到分身立即显示'
+                      : '切到桌面或其他应用时也保留悬浮窗，方便跨应用使用',
+                  trailing: Switch(
+                    value: st.toolboxOnlyInClone,
+                    onChanged: (v) => applyToolboxOnlyInClone(context, v),
+                  ),
+                  onTap: () => applyToolboxOnlyInClone(context, !st.toolboxOnlyInClone),
                 ),
               ]),
               const _A11yPermanentCard(),
@@ -300,10 +345,10 @@ class _ToolboxCrashLogScreenState extends State<ToolboxCrashLogScreen> {
       ),
     );
     if (ok != true) return;
-    await NativeBridge.toolboxCrashLogClear();
+    final r = await NativeBridge.toolboxCrashLogClear();
     await _reload();
     if (!mounted) return;
-    showGlassSnack(context, '已清空');
+    showGlassSnack(context, r == 'ok' ? '已清空' : '清空失败：$r');
   }
 
   @override
@@ -384,20 +429,24 @@ class _A11yPermanentCard extends StatefulWidget {
 
 class _A11yPermanentCardState extends State<_A11yPermanentCard> {
   Map<String, dynamic> _s = const {};
+  late final void Function(String) _shizukuCb;
 
   @override
   void initState() {
     super.initState();
-    NativeBridge.onShizukuResult = (r) {
+    _shizukuCb = (r) {
       _toast(r == 'ok' ? '已开启常驻模式' : r == 'denied' ? 'Shizuku 授权被拒绝' : '失败：$r');
       _load();
     };
+    NativeBridge.onShizukuResult = _shizukuCb;
     _load();
   }
 
   @override
   void dispose() {
-    NativeBridge.onShizukuResult = null;
+    if (identical(NativeBridge.onShizukuResult, _shizukuCb)) {
+      NativeBridge.onShizukuResult = null;
+    }
     super.dispose();
   }
 
@@ -415,11 +464,16 @@ class _A11yPermanentCardState extends State<_A11yPermanentCard> {
   Widget build(BuildContext context) {
     final permanent = _s['permanent'] == true;
     final adb = (_s['adb'] ?? 'adb shell pm grant com.parallelspace.parallel_space android.permission.WRITE_SECURE_SETTINGS').toString();
-    final shizukuSub = _s['shizukuRunning'] == true
-        ? 'Shizuku 已运行，点一下授权即可'
-        : _s['shizukuInstalled'] == true
-            ? 'Shizuku 未启动：打开 Shizuku →「通过无线调试启动」（Android 11+，按提示在通知里输入配对码，无需电脑）'
-            : '未安装 Shizuku：可在 GitHub / 酷安搜索 Shizuku 安装，用无线调试启动后回来点这里';
+    final wirelessConnected = _s['wirelessAdbConnected'] == true;
+    final wirelessPaired = _s['wirelessAdbPaired'] == true;
+    final shizukuRunning = _s['shizukuRunning'] == true;
+    final shizukuSub = wirelessConnected
+        ? '内置无线调试已连接，点一下即可完成授权（免装 Shizuku）'
+        : wirelessPaired
+            ? '内置无线调试已配对，点一下自动重连并开启常驻'
+            : shizukuRunning
+                ? 'Shizuku 已运行，点一下授权即可'
+                : '点此使用「内置无线调试」一键激活（无需安装 Shizuku / 电脑）';
     return SectionCard(title: '无障碍常驻（推荐，一次设置）', children: [
       GlassTile(
         icon: permanent ? Icons.verified_rounded : Icons.shield_outlined,
@@ -429,9 +483,16 @@ class _A11yPermanentCardState extends State<_A11yPermanentCard> {
       if (!permanent) ...[
         GlassTile(
           icon: Icons.bolt_rounded,
-          title: '① 用 Shizuku 一键开启（免电脑）',
+          title: '① 内置无线调试 / Shizuku 一键开启（免电脑）',
           subtitle: shizukuSub,
           onTap: () async {
+            if (!wirelessConnected && !wirelessPaired && !shizukuRunning) {
+              await Navigator.of(context).push(
+                CupertinoPageRoute(builder: (_) => const ShizukuCloneScreen()),
+              );
+              await _load();
+              return;
+            }
             final r = await NativeBridge.a11yGrantShizuku();
             switch (r) {
               case 'ok':
@@ -441,11 +502,8 @@ class _A11yPermanentCardState extends State<_A11yPermanentCard> {
                 _toast('请在弹窗里允许 Alter Ego 使用 Shizuku');
                 break;
               case 'not_installed':
-                await NativeBridge.openShizukuDownload();
-                _toast('已打开 Shizuku 下载页（需单独安装，不能打进本 APK）');
-                break;
               case 'not_running':
-                _toast('请先打开 Shizuku →「通过无线调试启动」（Android 11+，通知里输入配对码，无需电脑）');
+                _toast('请先在「原生极稳引擎」完成无线调试配对或启动 Shizuku');
                 break;
               default:
                 _toast('失败：$r');

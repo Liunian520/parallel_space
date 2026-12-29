@@ -25,7 +25,8 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
   String? _error;
   String? _firstPin; // 设置 PIN 时第一次输入
   bool _bioAvailable = false;
-  final _pad = GlobalKey<PinPadState>();
+  final _setupPad = GlobalKey<PinPadState>();
+  final _unlockPad = GlobalKey<PinPadState>();
 
   @override
   void initState() {
@@ -77,14 +78,18 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
     if (!ok || first == null || !mounted) return;
     final ok2 = await showPinDialog(context, title: '再次输入新 PIN', verify: (v) => v == first ? 'ok' : 'wrong');
     if (!ok2 || !mounted) return;
-    priv.changePin(first!);
-    showGlassSnack(context, 'PIN 已更新');
+    if (priv.changePin(first!)) {
+      showGlassSnack(context, 'PIN 已更新');
+    } else {
+      showGlassSnack(context, 'PIN 更新失败，请先解锁私密空间');
+    }
   }
 
   void _addClones(CloneStore store) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      backgroundColor: Colors.transparent,
       builder: (ctx) => ListenableBuilder(
         listenable: store,
         builder: (ctx, _) {
@@ -124,14 +129,14 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
         icon: Icons.shield_moon_rounded,
         title: _firstPin == null ? '设置私密空间 PIN' : '再次输入 PIN',
         subtitle: '4-6 位数字。PIN 仅以加盐哈希保存在本机，不会被备份导出。',
-        pad: PinPad(key: _pad, error: _error, onSubmit: (v) => _onSetup(priv, v)),
+        pad: PinPad(key: _setupPad, error: _error, onSubmit: (v) => _onSetup(priv, v)),
       );
     } else if (!priv.unlocked) {
       body = _lockView(
         icon: Icons.lock_rounded,
         title: '私密空间已锁定',
         subtitle: priv.biometricEnabled ? '使用指纹 / 面容，或输入 PIN' : '输入 PIN 解锁',
-        pad: PinPad(key: _pad, error: _error, onSubmit: (v) => _onUnlock(priv, v)),
+        pad: PinPad(key: _unlockPad, error: _error, onSubmit: (v) => _onUnlock(priv, v)),
         extra: priv.biometricEnabled
             ? TextButton.icon(
                 onPressed: () async {

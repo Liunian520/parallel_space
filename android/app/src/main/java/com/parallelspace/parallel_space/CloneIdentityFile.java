@@ -1,11 +1,8 @@
 package com.parallelspace.parallel_space;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -130,15 +127,25 @@ public final class CloneIdentityFile {
         });
     }
 
-    public static void remove(File filesDir, String pkg, int userId) {
-        String key = CloneIdentityPolicy.normalizeKey(pkg, userId);
+    private static File lockFile(File filesDir) {
+        return filesDir == null ? null : new File(filesDir, "clone_identity.lock");
+    }
+
+    public static void remove(final File filesDir, String pkg, int userId) {
+        final String key = CloneIdentityPolicy.normalizeKey(pkg, userId);
         if (key.isEmpty() || filesDir == null) return;
-        synchronized (LOCK) {
-            Loaded loaded = load(filesDir);
-            if (!loaded.ok || !loaded.clones.containsKey(key)) return;
-            loaded.clones.remove(key);
-            write(filesDir, loaded.clones);
-        }
+        FileIoCompat.withFileLock(lockFile(filesDir), new FileIoCompat.LockAction<Void>() {
+            @Override
+            public Void run() {
+                synchronized (LOCK) {
+                    Loaded loaded = load(filesDir);
+                    if (!loaded.ok || !loaded.clones.containsKey(key)) return null;
+                    loaded.clones.remove(key);
+                    write(filesDir, loaded.clones);
+                    return null;
+                }
+            }
+        });
     }
 
     /**
@@ -217,20 +224,25 @@ public final class CloneIdentityFile {
         CloneIdentityPolicy.Record apply(CloneIdentityPolicy.Record current, Set<String> usedByOthers);
     }
 
-    private static CloneIdentityPolicy.Record update(File filesDir, String key, Edit edit) {
-        synchronized (LOCK) {
-            Loaded loaded = load(filesDir);
-            if (!loaded.ok) {
-                throw new IllegalStateException("标识文件损坏，已停止写入");
+    private static CloneIdentityPolicy.Record update(final File filesDir, final String key, final Edit edit) {
+        return FileIoCompat.withFileLock(lockFile(filesDir), new FileIoCompat.LockAction<CloneIdentityPolicy.Record>() {
+            @Override
+            public CloneIdentityPolicy.Record run() {
+                synchronized (LOCK) {
+                    Loaded loaded = load(filesDir);
+                    if (!loaded.ok) {
+                        throw new IllegalStateException("标识文件损坏，已停止写入");
+                    }
+                    Set<String> used = usedIds(loaded.clones, key);
+                    CloneIdentityPolicy.Record next = edit.apply(loaded.clones.get(key), used);
+                    if (next == null) next = new CloneIdentityPolicy.Record(false, null);
+                    if (!next.enabled && next.androidId == null) loaded.clones.remove(key);
+                    else loaded.clones.put(key, next);
+                    write(filesDir, loaded.clones);
+                    return next;
+                }
             }
-            Set<String> used = usedIds(loaded.clones, key);
-            CloneIdentityPolicy.Record next = edit.apply(loaded.clones.get(key), used);
-            if (next == null) next = new CloneIdentityPolicy.Record(false, null);
-            if (!next.enabled && next.androidId == null) loaded.clones.remove(key);
-            else loaded.clones.put(key, next);
-            write(filesDir, loaded.clones);
-            return next;
-        }
+        });
     }
 
     private static Map<String, CloneIdentityPolicy.Record> readOrEmpty(File filesDir) {
@@ -243,7 +255,7 @@ public final class CloneIdentityFile {
         File f = storeFile(filesDir);
         if (!f.isFile()) return Loaded.ok(new LinkedHashMap<String, CloneIdentityPolicy.Record>());
         try {
-            String text = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            String text = new String(FileIoCompat.readAllBytes(f), StandardCharsets.UTF_8);
             if (text.trim().isEmpty()) return Loaded.ok(new LinkedHashMap<String, CloneIdentityPolicy.Record>());
             return Loaded.ok(new LinkedHashMap<String, CloneIdentityPolicy.Record>(parse(text)));
         } catch (RuntimeException e) {
@@ -255,28 +267,12 @@ public final class CloneIdentityFile {
 
     private static void write(File filesDir, Map<String, CloneIdentityPolicy.Record> clones) {
         if (filesDir == null) throw new IllegalArgumentException("dir");
-        if (!filesDir.exists() && !filesDir.mkdirs() && !filesDir.isDirectory()) {
-            throw new IllegalStateException("无法创建目录");
-        }
         File dest = storeFile(filesDir);
-        File tmp = new File(filesDir, FILE_NAME + ".tmp");
         byte[] bytes = toJson(clones).getBytes(StandardCharsets.UTF_8);
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(bytes);
-            out.getFD().sync();
-        } catch (IOException e) {
-            tmp.delete();
-            throw new IllegalStateException("写入标识失败");
-        }
         try {
-            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException atomic) {
-            try {
-                Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            } catch (IOException e) {
-                tmp.delete();
-                throw new IllegalStateException("替换标识文件失败");
-            }
+            FileIoCompat.writeAtomic(dest, bytes);
+        } catch (IOException e) {
+            throw new IllegalStateException("写入标识失败", e);
         }
     }
 

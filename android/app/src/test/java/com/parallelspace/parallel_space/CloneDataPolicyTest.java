@@ -65,6 +65,18 @@ public final class CloneDataPolicyTest {
         check(CloneDataPolicy.isSafeZipEntry("clones/0/apk/base.apk"), "apk");
         check("files/a.db".equals(CloneDataPolicy.normalizePath("/files/a.db/")), "normalize slashes");
         check("files/a.db".equals(CloneDataPolicy.normalizePath("files\\a.db")), "normalize backslash");
+
+        check(CloneDataPolicy.isSafePackageName("com.tencent.mm"), "safe package name");
+        check(CloneDataPolicy.isSafePackageName("a.b_1-c"), "safe package with underscore/hyphen");
+        check(!CloneDataPolicy.isSafePackageName(null), "null pkg rejected");
+        check(!CloneDataPolicy.isSafePackageName(""), "empty pkg rejected");
+        check(!CloneDataPolicy.isSafePackageName("com..mm"), "double-dot pkg rejected");
+        check(!CloneDataPolicy.isSafePackageName("../etc"), "traversal pkg rejected");
+        check(!CloneDataPolicy.isSafePackageName("com.a/b"), "slash pkg rejected");
+        check(!CloneDataPolicy.isSafePackageName("com.a\\b"), "backslash pkg rejected");
+        check(!CloneDataPolicy.isSafePackageName(".com.a"), "leading dot pkg rejected");
+        check(!CloneDataPolicy.isSafePackageName("com.a."), "trailing dot pkg rejected");
+        check(!CloneDataPolicy.isSafePackageName("com.a;rm"), "semicolon pkg rejected");
     }
 
     private static void skipRules() {

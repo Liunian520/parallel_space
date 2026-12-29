@@ -27,7 +27,11 @@ class PackageLaunchDecision {
 ///
 /// 数据仍存于 `clones.v1`（原生快捷方式跳板也读取它）。旧版本的“模拟分身”（没有包名）在加载时丢弃。
 class CloneStore extends ChangeNotifier {
-  CloneStore(this._prefs) {
+  CloneStore(this._prefs, {Map<String, dynamic>? initialVirtualStatus}) {
+    if (initialVirtualStatus != null) {
+      _applyVirtual(initialVirtualStatus);
+      _initialCheckDone = true;
+    }
     final raw = _prefs.getString(_key);
     if (raw != null) _loadFrom(raw);
     mockingUid = _prefs.getString('$_key.mocking');
@@ -35,6 +39,8 @@ class CloneStore extends ChangeNotifier {
       mockingUid = null;
       _prefs.remove('$_key.mocking');
     }
+    _loadCloneMocks();
+    _loadArmedBurn();
     // 每次启动都清洗：预装 / 非 userAdded 不得出现在列表（删资料重建也不该带回来）
     if (_scrubPresets()) _migrated = true;
     _prefs.setBool('$_key.userOnly', true);
@@ -47,6 +53,9 @@ class CloneStore extends ChangeNotifier {
       _persistDefaultPrefs();
     }
   }
+
+  bool _initialCheckDone = false;
+  bool get initialCheckDone => _initialCheckDone;
 
   static const _key = 'clones.v1';
   static const _defaultsKey = 'clone.defaults.v1';
@@ -140,6 +149,143 @@ class CloneStore extends ChangeNotifier {
 
   /// 当前正在系统级模拟定位的分身（同一时间仅一个）。
   String? mockingUid;
+
+  /// 当前正在分身独立定位的分身 uid 集合（可多个同时生效）。
+  final Set<String> _cloneMockingUids = {};
+  Set<String> get cloneMockingUids => Set.unmodifiable(_cloneMockingUids);
+  bool isCloneMocking(String uid) => _cloneMockingUids.contains(uid);
+
+  /// 运行中分身的内存占用（KB，纯内存态，不落盘）。
+  final Map<String, int> _runningMemoryKb = {};
+  Set<String> get runningUids => Set.unmodifiable(_runningMemoryKb.keys);
+  bool isRunning(String uid) => _runningMemoryKb.containsKey(uid);
+  int runningMemoryKb(String uid) => _runningMemoryKb[uid] ?? 0;
+  int get runningCount => _runningMemoryKb.length;
+  int get totalRunningMemoryKb => _runningMemoryKb.values.fold(0, (a, b) => a + b);
+
+  /// 所有可见分身的去重自定义分组标签（保持首次出现顺序）。
+  List<String> get allGroupTags {
+    final out = <String>[];
+    final seen = <String>{};
+    for (final c in visibleClones) {
+      final tag = CloneApp.normalizeGroupTag(c.groupTag);
+      if (tag != null && seen.add(tag)) out.add(tag);
+    }
+    return List.unmodifiable(out);
+  }
+
+  /// 轻量化查询当前运行中的分身与内存占用（不扫描磁盘）。
+  Future<void> refreshRunningStates() async {
+    if (!engineAvailable || _clones.isEmpty) {
+      if (_runningMemoryKb.isNotEmpty) {
+        _runningMemoryKb.clear();
+        notifyListeners();
+      }
+      return;
+    }
+    try {
+      final items = [
+        for (final c in _clones) {'pkg': c.packageName, 'userId': c.userId},
+      ];
+      final res = await NativeBridge.getCloneRunningStates(items);
+      if (res['r'] != 'ok') return;
+      final next = <String, int>{};
+      final rawItems = res['items'];
+      if (rawItems is List) {
+        for (final raw in rawItems) {
+          if (raw is! Map) continue;
+          if (raw['running'] != true) continue;
+          final pkg = raw['pkg']?.toString() ?? '';
+          if (pkg.isEmpty) continue;
+          final userId = (raw['userId'] as num?)?.toInt() ?? 0;
+          final uid = CloneApp.uidFor(pkg, userId);
+          if (byId(uid) == null) continue;
+          final memKb = (raw['memoryKb'] as num?)?.toInt() ?? 0;
+          next[uid] = memKb < 0 ? 0 : memKb;
+        }
+      }
+      if (!_sameIntMap(_runningMemoryKb, next)) {
+        _runningMemoryKb
+          ..clear()
+          ..addAll(next);
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  static bool _sameIntMap(Map<String, int> a, Map<String, int> b) {
+    if (a.length != b.length) return false;
+    for (final e in a.entries) {
+      if (b[e.key] != e.value) return false;
+    }
+    return true;
+  }
+
+  void markStopped(String uid) {
+    if (_runningMemoryKb.remove(uid) != null) {
+      notifyListeners();
+    }
+  }
+
+  void clearAllRunning() {
+    if (_runningMemoryKb.isNotEmpty) {
+      _runningMemoryKb.clear();
+      notifyListeners();
+    }
+  }
+
+  void _loadCloneMocks() {
+    _cloneMockingUids.clear();
+    final raw = _prefs.getStringList('$_key.cloneMocks');
+    if (raw != null) {
+      for (final uid in raw) {
+        if (byId(uid) != null) _cloneMockingUids.add(uid);
+      }
+      if (_cloneMockingUids.length != raw.length) _persistCloneMocks();
+    }
+  }
+
+  void _persistCloneMocks() {
+    if (_cloneMockingUids.isEmpty) {
+      _prefs.remove('$_key.cloneMocks');
+    } else {
+      _prefs.setStringList('$_key.cloneMocks', _cloneMockingUids.toList());
+    }
+  }
+
+  static const _armedBurnKey = '$_key.armedBurn';
+  final Set<String> _armedBurnUids = {};
+
+  void _loadArmedBurn() {
+    _armedBurnUids.clear();
+    final raw = _prefs.getStringList(_armedBurnKey);
+    if (raw == null) return;
+    for (final uid in raw) {
+      final c = byId(uid);
+      if (c != null && c.ephemeral && c.autoBurnOnReturn) {
+        c.armedForBurn = true;
+        _armedBurnUids.add(uid);
+      }
+    }
+    if (_armedBurnUids.length != raw.length) _persistArmedBurn();
+  }
+
+  void _persistArmedBurn() {
+    if (_armedBurnUids.isEmpty) {
+      _prefs.remove(_armedBurnKey);
+    } else {
+      _prefs.setStringList(_armedBurnKey, _armedBurnUids.toList());
+    }
+  }
+
+  void setArmedForBurn(CloneApp c, bool armed) {
+    final nextArmed = armed && c.ephemeral && c.autoBurnOnReturn;
+    final flagChanged = c.armedForBurn != nextArmed;
+    c.armedForBurn = nextArmed;
+    final setChanged = nextArmed ? _armedBurnUids.add(c.uid) : _armedBurnUids.remove(c.uid);
+    if (setChanged) _persistArmedBurn();
+    if (flagChanged || setChanged) notifyListeners();
+  }
 
   /// 工作资料状态（遗留；主路径已改为虚拟引擎）。
   WorkProfileStatus status = const WorkProfileStatus();
@@ -437,10 +583,10 @@ class CloneStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 名单已经空了时，把磁盘、名称文件、快捷方式里还在的身份加回。
-  /// 已有的不覆盖。自定义名单独保存，避免和系统应用名写成同一个字段后在下次启动被丢掉。
-  /// 不碰虚拟数据目录，也不把引擎名单里多出来的包写进来。
-  Future<void> _adoptRecovered() async {
+  /// 把磁盘、名称文件、快捷方式里还在的身份加回名单。
+  /// [onlyListed] 为真时只恢复引擎这次明确列出的实例，避免把已删除残留再加回。
+  Future<void> _adoptRecovered({List<AppInfo> listedApps = const [], bool onlyListed = false}) async {
+    final listedByKey = {for (final a in listedApps) '${a.packageName}#${a.userId}': a};
     final evidence = await NativeBridge.recoverableClones();
     for (final item in evidence) {
       final pkg = item['pkg'];
@@ -448,37 +594,65 @@ class CloneStore extends ChangeNotifier {
       if (pkg is! String || user is! num) continue;
       final userId = user.toInt();
       if (byInstance(pkg, userId) != null) continue;
-      final label = item['label'] is String ? (item['label'] as String).trim() : '';
+      final listed = listedByKey['$pkg#$userId'];
+      if (onlyListed && listed == null) continue;
+      final appName = (listed != null && listed.name.isNotEmpty) ? listed.name : pkg;
+      final version = listed?.version ?? '';
+      final rawLabel = item['label'] is String ? (item['label'] as String).trim() : '';
+      final customLabel = (rawLabel.isEmpty || rawLabel == appName) ? null : rawLabel;
       adoptRestored(
         packageName: pkg,
         userId: userId,
-        appName: pkg,
-        customLabel: label.isEmpty ? null : label,
+        appName: appName,
+        customLabel: customLabel,
+        version: version,
       );
     }
   }
 
   /// 从系统读取工作资料状态与其中的应用，并同步分身列表。
   bool _relinkTried = false;
+  Future<void>? _refreshTask;
 
-  Future<void> refresh() async {
+  Future<void> refresh() {
+    final active = _refreshTask;
+    if (active != null) return active;
+    final task = _doRefresh();
+    _refreshTask = task;
+    return task.whenComplete(() {
+      if (identical(_refreshTask, task)) _refreshTask = null;
+    });
+  }
+
+  Future<void> _doRefresh() async {
     if (_refreshing) return;
     _refreshing = true;
     try {
       final vs = await NativeBridge.virtualStatus();
       _applyVirtual(vs);
+      _initialCheckDone = true;
 
       if (engineAvailable) {
         final listed = await NativeBridge.listVirtualClones();
         // 空列表不是「确认一台都没装」。Binder 失败时引擎会返回空列表而不抛错。
         final drop = listed.authoritative && listed.apps.isNotEmpty;
         sync(listed.apps, removeAbsent: drop);
-        // 只在名单已经是空的时候，用磁盘、名称或快捷方式把身份加回来。
-        // 不把引擎此刻列出的包直接写进空名单，避免把用户没添加过的应用变成新分身。
-        if (_clones.isEmpty) await _adoptRecovered();
+        // 名单为空时直接补回磁盘/名称/快捷方式里的全部身份；
+        // 名单非空（例如用户重装或升级后重加了一个）时，把引擎已列出但界面缺失的分身也按证据补回。
+        if (_clones.isEmpty) {
+          await _adoptRecovered(listedApps: listed.apps);
+        } else if (listed.apps.any(
+          (a) => !isPresetPackage(a.packageName, label: a.name) && byInstance(a.packageName, a.userId) == null,
+        )) {
+          await _adoptRecovered(listedApps: listed.apps, onlyListed: true);
+        }
         // 仍探测工作资料状态（设置页展示），但不依赖它
         status = (await NativeBridge.workSnapshot()).status;
+        final cloneLocs = await NativeBridge.listCloneLocations();
+        _syncCloneMocksFromNative(cloneLocs);
+        await refreshRunningStates();
       } else {
+        await refreshRunningStates();
         final snap = await NativeBridge.workSnapshot();
         status = snap.status;
         if (snap.status.state == WorkState.ready) {
@@ -493,10 +667,12 @@ class CloneStore extends ChangeNotifier {
         }
       }
     } catch (e) {
+      _initialCheckDone = true;
       engineAvailable = false;
       engineError = 'refresh: $e';
       notifyListeners();
     } finally {
+      _initialCheckDone = true;
       _refreshing = false;
     }
   }
@@ -534,7 +710,10 @@ class CloneStore extends ChangeNotifier {
     if (removeAbsent) {
       final before = _clones.length;
       _clones.removeWhere((c) => !byPkg.containsKey(k(c.packageName, c.userId)));
-      if (_clones.length != before) changed = true;
+      if (_clones.length != before) {
+        _runningMemoryKb.removeWhere((uid, _) => byId(uid) == null);
+        changed = true;
+      }
     }
     if (mockingUid != null && byId(mockingUid!) == null) {
       mockingUid = null;
@@ -562,6 +741,7 @@ class CloneStore extends ChangeNotifier {
   /// 测试 / 预览用：直接设置状态。
   @visibleForTesting
   void debugSetStatus(WorkProfileStatus s) {
+    _initialCheckDone = true;
     status = s;
     notifyListeners();
   }
@@ -592,6 +772,7 @@ class CloneStore extends ChangeNotifier {
       _clones.add(c);
     } else {
       if (appName.isNotEmpty) c.appName = appName;
+      if (version.isNotEmpty) c.version = version;
       if (customLabel != null && customLabel.trim().isNotEmpty) c.customLabel = customLabel.trim();
       if (deviceIdIsolated != null) c.deviceIdIsolated = deviceIdIsolated;
       c.userAdded = true;
@@ -608,8 +789,36 @@ class CloneStore extends ChangeNotifier {
 
   void remove(String uid) {
     _clones.removeWhere((c) => c.uid == uid);
+    _runningMemoryKb.remove(uid);
     if (mockingUid == uid) setMocking(null);
+    if (_cloneMockingUids.remove(uid)) _persistCloneMocks();
+    if (_armedBurnUids.remove(uid)) _persistArmedBurn();
     _changed();
+  }
+
+  void setCloneMocking(String uid, bool active) {
+    final changed = active ? _cloneMockingUids.add(uid) : _cloneMockingUids.remove(uid);
+    if (changed) {
+      _persistCloneMocks();
+      notifyListeners();
+    }
+  }
+
+  void _syncCloneMocksFromNative(Map<String, Map<String, dynamic>> locs) {
+    final next = <String>{};
+    for (final c in _clones) {
+      final key = '${c.packageName}#${c.userId}';
+      if (locs[key]?['enabled'] == true) {
+        next.add(c.uid);
+      }
+    }
+    if (next.length != _cloneMockingUids.length || !next.containsAll(_cloneMockingUids)) {
+      _cloneMockingUids
+        ..clear()
+        ..addAll(next);
+      _persistCloneMocks();
+      notifyListeners();
+    }
   }
 
   /// 按 uid 排序（主屏只显示非私密分身，不能用可见列表的下标直接操作完整列表）。
@@ -665,11 +874,19 @@ class CloneStore extends ChangeNotifier {
           version: c.version,
           category: c.category,
           frozen: c.frozen,
+          userAdded: c.userAdded,
+          deviceIdIsolated: c.deviceIdIsolated,
+          ephemeral: c.ephemeral,
+          autoBurnOnReturn: c.autoBurnOnReturn,
           // launchKey 是这一份分身的身份，不是可被覆盖重置的开关。
           launchKey: c.launchKey,
         );
       }
       setMocking(null);
+      if (_cloneMockingUids.isNotEmpty) {
+        _cloneMockingUids.clear();
+        _persistCloneMocks();
+      }
     }
     var applied = 0, missing = 0;
     for (final b in incoming) {
@@ -687,8 +904,12 @@ class CloneStore extends ChangeNotifier {
         ..mockName = b.mockName
         ..mockLat = b.mockLat
         ..mockLng = b.mockLng
+        ..mockScope = b.mockScope
         ..isPrivate = b.isPrivate
-        ..autoFreezeMin = b.autoFreezeMin;
+        ..autoFreezeMin = b.autoFreezeMin
+        ..ephemeral = b.ephemeral
+        ..autoBurnOnReturn = b.autoBurnOnReturn
+        ..groupTag = b.groupTag;
       applied++;
     }
     _changed();

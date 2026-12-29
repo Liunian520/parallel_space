@@ -166,6 +166,42 @@ void main() {
     expect(restarted.resolve('w:com.mm#1')!.customLabel, '陈令轩');
   });
 
+  test('名单非空时也能按证据补回引擎新列出的其余实例，且不拉回未列出的残留', () async {
+    SharedPreferences.setMockInitialValues({'clones.v1.userOnly': true});
+    final s = CloneStore(await SharedPreferences.getInstance());
+    s.addFromApp(const AppInfo(packageName: 'com.mm', name: '小雅智能助手', version: '2.2.4800', userId: 0));
+    _channel((call) async {
+      if (call.method == 'virtualStatus') return {'available': true, 'engine': 'fake'};
+      if (call.method == 'listVirtualClones') {
+        return {
+          'complete': true,
+          'apps': [
+            {'pkg': 'com.mm', 'label': '小雅智能助手', 'ver': '2.2.4800', 'cat': 'other', 'userId': 0, 'inWork': true},
+            {'pkg': 'com.mm', 'label': '小雅智能助手', 'ver': '2.2.4800', 'cat': 'other', 'userId': 1, 'inWork': true},
+            {'pkg': 'com.mm', 'label': '小雅智能助手', 'ver': '2.2.4800', 'cat': 'other', 'userId': 2, 'inWork': true},
+          ],
+        };
+      }
+      if (call.method == 'listWorkApps') return {'state': 'none', 'apps': <Map>[]};
+      if (call.method == 'recoverableClones') {
+        return [
+          {'pkg': 'com.mm', 'userId': 0, 'label': '小雅智能助手'},
+          {'pkg': 'com.mm', 'userId': 1, 'label': '陈令轩'},
+          {'pkg': 'com.mm', 'userId': 2, 'label': '田畅韡'},
+          {'pkg': 'com.mm', 'userId': 3, 'label': '已删残留'},
+        ];
+      }
+      return null;
+    });
+    await s.refresh();
+    expect(s.byInstance('com.mm', 0)!.customLabel, isNull);
+    expect(s.resolve('w:com.mm#1')!.customLabel, '陈令轩');
+    expect(s.resolve('w:com.mm#1')!.appName, '小雅智能助手');
+    expect(s.resolve('w:com.mm#1')!.version, '2.2.4800');
+    expect(s.resolve('w:com.mm#2')!.customLabel, '田畅韡');
+    expect(s.byInstance('com.mm', 3), isNull, reason: '引擎未列出的残留不得在非空名单下加回');
+  });
+
   test('权威的较短名单仍删除缺席分身，残留证据不能加回', () async {
     final s = await _two();
     _channel((call) async {

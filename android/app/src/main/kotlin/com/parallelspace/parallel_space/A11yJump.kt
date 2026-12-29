@@ -63,6 +63,8 @@ object A11yJump {
 
     fun status(ctx: Context): Map<String, Any?> = mapOf(
         "on" to OemAdapter.accessibilityOn(ctx),
+        "connected" to (ToolboxAccessibilityService.instance != null),
+        "canPerformGestures" to ToolboxAccessibilityService.canPerformGesturesNow(),
         "restricted" to (if (OemAdapter.accessibilityOn(ctx)) false else restricted(ctx)),
         "sdk" to Build.VERSION.SDK_INT,
         "rom" to OemAdapter.rom,

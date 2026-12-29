@@ -328,8 +328,8 @@ void main() {
     await settle(t, 5);
     await t.tap(sw);
     await settle(t);
-    await t.scrollUntilVisible(find.text('东京'), 200, scrollable: find.byType(Scrollable).first);
-    await t.tap(find.text('东京'));
+    await t.scrollUntilVisible(find.text('上海外滩'), 200, scrollable: find.byType(Scrollable).first);
+    await t.tap(find.text('上海外滩'));
     await settle(t);
     expect(find.text('开始模拟'), findsOneWidget);
 

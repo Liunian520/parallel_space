@@ -3,9 +3,17 @@
     <!-- local_auth 需要 AppCompat 主题（Android 8 及以下否则崩溃） -->
     <style name="LaunchTheme" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="android:windowBackground">@drawable/launch_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
     <style name="NormalTheme" parent="Theme.AppCompat.Light.NoActionBar">
-        <item name="android:windowBackground">?android:colorBackground</item>
+        <item name="android:windowBackground">@color/launch_surface</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
     <!-- 生物识别跳板：透明，不留在最近任务里。主界面本身仍然出现在最近任务。 -->
     <style name="Theme.VaultAuth" parent="Theme.AppCompat.Light.NoActionBar">
@@ -29,11 +37,13 @@
     </style>
 
     <!-- 覆盖 Bcore 的 BTheme：只作用于 ProxyActivity 自己的窗口。
+         必须保持 windowBackground 透明，否则应用内弹窗/浮窗 Activity 落在 ProxyActivity 上时
+         会先铺一层实色白底盖住下层页面。
          客户 Activity 的主题在启动时被换成客户包的 ActivityInfo，不读这个 style。
          API 36 上 windowOptOutEdgeToEdgeEnforcement 对 targetSdk 36 无效。
          顶栏间距由 CloneWindowFix 按真实 insets 给 content 加 padding。 -->
     <style name="BTheme" parent="@android:style/Theme.Light.NoTitleBar">
-        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowDisablePreview">true</item>
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>

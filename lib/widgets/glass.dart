@@ -46,6 +46,8 @@ class Glass extends StatelessWidget {
     final live = blur && !Effects.reducedOf(context);
     // 没有实时模糊时提高不透明度，保证文字可读
     final a = opacity ?? (live ? (dark ? 0.10 : 0.55) : (dark ? 0.16 : 0.72));
+    final topAlpha = (dark ? a + 0.3 : a).clamp(0.0, 1.0);
+    final bottomAlpha = (dark ? a + 0.2 : (a >= 0.88 ? a * 0.95 : a * 0.6)).clamp(0.0, 1.0);
     final box = DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: br,
@@ -53,8 +55,8 @@ class Glass extends StatelessWidget {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
-            (dark ? s.surfaceContainerHigh : Colors.white).withValues(alpha: dark ? a + 0.3 : a),
-            (dark ? s.surfaceContainer : s.primaryContainer).withValues(alpha: dark ? a + 0.2 : a * 0.6),
+            (dark ? s.surfaceContainerHigh : Colors.white).withValues(alpha: topAlpha),
+            (dark ? s.surfaceContainer : s.primaryContainer).withValues(alpha: bottomAlpha),
           ],
         ),
         border: Border.all(color: Colors.white.withValues(alpha: dark ? 0.10 : 0.6), width: 1),
@@ -80,21 +82,36 @@ class GlassSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
+    final reduced = Effects.reducedOf(context);
+    final maxHeight = (mq.size.height - mq.padding.top - 24 - mq.viewInsets.bottom).clamp(0.0, mq.size.height);
+    final sheetOpacity = reduced ? (dark ? 0.72 : 0.97) : (dark ? 0.42 : 0.88);
     return Padding(
       padding: EdgeInsets.fromLTRB(12, 0, 12, 12 + mq.viewInsets.bottom),
       child: Center(
         heightFactor: 1,
         child: ConstrainedBox(
           // 平板 / 折叠屏展开时不要铺满整个宽度
-          constraints: BoxConstraints(maxWidth: 560, maxHeight: mq.size.height - mq.padding.top - 24 - mq.viewInsets.bottom),
-          child: Glass(
-            radius: 32,
-            blur: true,
-            opacity: Effects.reducedOf(context) ? (dark ? 0.62 : 0.95) : (dark ? 0.14 : 0.85),
-            padding: padding,
-            child: SafeArea(
-              top: false,
-              child: scrollable ? SingleChildScrollView(physics: const ClampingScrollPhysics(), child: child) : child,
+          constraints: BoxConstraints(maxWidth: 560, maxHeight: maxHeight),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(32),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: dark ? 0.36 : 0.12),
+                  blurRadius: 24,
+                  offset: const Offset(0, 8),
+                ),
+              ],
+            ),
+            child: Glass(
+              radius: 32,
+              blur: true,
+              opacity: sheetOpacity,
+              padding: padding,
+              child: SafeArea(
+                top: false,
+                child: scrollable ? SingleChildScrollView(physics: const ClampingScrollPhysics(), child: child) : child,
+              ),
             ),
           ),
         ),

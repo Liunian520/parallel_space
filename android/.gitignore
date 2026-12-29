@@ -12,3 +12,9 @@ GeneratedPluginRegistrant.java
 key.properties
 **/*.keystore
 **/*.jks
+
+/.kotlin/
+/build/
+*.bak
+*.bak-*
+hs_err_pid*.log

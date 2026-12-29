@@ -2,6 +2,7 @@ package com.parallelspace.parallel_space
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
@@ -9,6 +10,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONTokener
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -19,24 +21,44 @@ object ManifestWebFetcher {
     fun fetch(activity: Activity, url: String, result: MethodChannel.Result) {
         val done = AtomicBoolean(false)
         val main = Handler(Looper.getMainLooper())
+        val parsed = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            null
+        }
+        if (parsed == null || !parsed.scheme.equals("https", ignoreCase = true) || parsed.host.isNullOrBlank()) {
+            main.post {
+                if (done.compareAndSet(false, true)) {
+                    result.success(null)
+                }
+            }
+            return
+        }
+        var localWeb: WebView? = null
+        var timeoutRunnable: Runnable? = null
         fun finish(body: String?) {
             if (!done.compareAndSet(false, true)) return
             main.post {
+                timeoutRunnable?.let { main.removeCallbacks(it) }
+                timeoutRunnable = null
                 try {
-                    web?.stopLoading()
-                    web?.destroy()
+                    localWeb?.stopLoading()
+                    localWeb?.destroy()
                 } catch (_: Exception) {
                 }
-                web = null
+                localWeb = null
                 result.success(body)
             }
         }
         main.post {
+            if (done.get()) return@post
             try {
                 val wv = WebView(activity.applicationContext)
-                web = wv
+                localWeb = wv
                 wv.settings.javaScriptEnabled = true
                 wv.settings.domStorageEnabled = true
+                wv.settings.allowFileAccess = false
+                wv.settings.allowContentAccess = false
                 wv.addJavascriptInterface(object {
                     @JavascriptInterface
                     fun onText(t: String?) {
@@ -45,7 +67,10 @@ object ManifestWebFetcher {
                     }
                 }, "PS")
                 wv.webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        val scheme = request?.url?.scheme
+                        return scheme == null || !scheme.equals("https", ignoreCase = true)
+                    }
 
                     override fun onPageFinished(view: WebView?, u: String?) {
                         // 最终页可能是 .txt；用 JS 取 body 文本
@@ -69,15 +94,14 @@ object ManifestWebFetcher {
                     }
                 }
                 wv.loadUrl(url)
-                main.postDelayed({ finish(null) }, 45_000)
+                timeoutRunnable = Runnable { finish(null) }.also {
+                    main.postDelayed(it, 45_000)
+                }
             } catch (e: Exception) {
                 finish(null)
             }
         }
     }
-
-    @Volatile
-    private var web: WebView? = null
 
     private fun looksLikeJson(s: String): Boolean {
         val t = s.trim()
@@ -94,10 +118,10 @@ object ManifestWebFetcher {
 
     private fun unescapeJsString(raw: String?): String {
         if (raw == null || raw == "null") return ""
-        var s = raw
-        if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
-            s = s.substring(1, s.length - 1)
+        return try {
+            JSONTokener(raw).nextValue() as? String ?: ""
+        } catch (_: Exception) {
+            ""
         }
-        return s.replace("\\n", "\n").replace("\\r", "\r").replace("\\\"", "\"").replace("\\\\", "\\").replace("\\u003C", "<")
     }
 }
